@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.14"]
+        # both ends of every supported range in pyproject.toml
+        resolution: ["lowest-direct", "highest"]
+    name: py${{ matrix.python }} / ${{ matrix.resolution }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv sync --python ${{ matrix.python }} --resolution ${{ matrix.resolution }}
+      - run: uv run --no-sync pytest -v
