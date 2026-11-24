@@ -18,16 +18,16 @@ Python.
 This project builds that tool, and a benchmark that measures honestly whether a
 replay system actually works.
 
-**Why this person is building it.** Two goals, in priority order:
+**Why this person is building it.** One goal:
 
-1. **An open-source engineering artifact with real users**, demonstrable to
-   recruiters during a Spring 2027 graduation job search that is already
-   underway. This is the primary goal.
-2. **A scoped research topic for a Spring 2027 research semester**, which needs
-   an advisor and a direction by January 2027. Secondary, but real.
+**An open-source engineering artifact built to the standard of a tool with
+real users**, demonstrable to recruiters during a Spring 2027 graduation job
+search that is already underway. Adoption is *not* a success criterion;
+user-grade quality is. Every decision is made as if strangers will install it:
+safe defaults, loud failures, documented limits.
 
-The design deliberately serves both from one codebase: the recorder is the
-engineering artifact, and the benchmark it enables is the research.
+The fidelity benchmark (§6.8) is part of that artifact: it is how the tool
+proves its claims, not a separate research track.
 
 **What the prior art survey found** (2026-11-23, detail in §5):
 
@@ -85,17 +85,18 @@ Things that would make this a failure even if the code works:
 - **Silent partial determinism.** A replay that looks faithful but isn't is
   worse than no tool at all, because it produces confident wrong conclusions.
   Every unsound replay must announce itself.
-- **Becoming the sixth zero-star repo.** The primary goal is users. An elegant
-  unused library is a failed project under this design's own terms.
+- **Portfolio-grade shortcuts.** Anything a real user would trip over is a
+  defect even if nobody is using it yet: secrets written into a journal that
+  gets committed, a silent no-op after an SDK upgrade, undocumented behaviour,
+  an untested supported version.
 
 ---
 
 ## 4. Constraints
 
 - **Solo developer, part-time**, alongside a final semester and a job search.
-- **Timeline is the binding constraint.** A shippable v1 must exist by roughly
-  2026-12-20 to be useful for January recruiting and for approaching a research
-  advisor with working code in hand.
+- **No deadline.** Milestones are ordered by dependency, not by date, and each
+  ships when it meets the quality bar in §1. Speed never justifies a cut.
 - **Hardware:** MacBook M3 Pro (18 GB), desktop with RTX 5080 (32 GB DDR5). Not
   compute-bound; irrelevant to this design except for running local models in
   tests.
@@ -104,8 +105,6 @@ Things that would make this a failure even if the code works:
   OpenAI Agents SDK — not hand-rolled SDK loops. This is the single most
   consequential constraint in this document: it is what forces §5.4 and rules
   out the simpler path in §5.3.
-- The research semester needs an advisor by January. The benchmark must be
-  describable to a professor as a self-contained one-semester project.
 
 ---
 
@@ -169,8 +168,10 @@ import agentreplay; agentreplay.record()
 
 Patch `httpx` at the transport layer, plus `time`, `random`, and the asyncio task
 factory. Every Python LLM framework ultimately issues model calls through
-`httpx` — the OpenAI and Anthropic SDKs both do — so **one interception point
-covers every framework**, with no per-framework work for model calls at all.
+the `httpx` family — as of 2026-11 the OpenAI and Anthropic SDKs depend on
+`httpx2`, whose client classes are distinct from `httpx`'s, so both are patched —
+and that **one interception layer covers every framework**, with no
+per-framework work for model calls at all.
 
 Tool calls are the exception. A local Python tool function executed inside a
 framework's runtime never touches the network, so the transport layer cannot see
@@ -249,7 +250,11 @@ wrote — write files, hit a database, send email. In CI that is unacceptable: a
 not merely a determinism one.
 
 Replay therefore installs a **socket guard** that raises on any outbound
-connection not served from the journal. Unwrapped network access becomes a loud
+connection not served from the journal. Real agents legitimately talk to local
+infrastructure, such as a Postgres or Redis checkpointer, so the guard takes an explicit
+`allow_hosts` list (`host` or `host:port`). The default is empty, and every allowed
+host actually contacted is listed in the replay report, so an exception is
+never silent. Unwrapped network access becomes a loud
 error naming the call site rather than a silent escape. (`agrepl` takes the same
 posture at the proxy layer, refusing all outbound TCP in strict mode; this is the
 in-process equivalent.)
@@ -259,7 +264,7 @@ The guard doubles as the network half of hole detection. The remaining holes —
 entry points and flagging unregistered use into the journal. **Both ship in M1**,
 not M2: §3a forbids silent partial determinism, and a replay that quietly
 diverges because the agent called `uuid4()` is precisely that. Detection is
-roughly a day of work; full interception (§5.4) is not, and stays in M2.
+cheap, so there is no reason to defer it.
 
 M1's determinism claim is therefore bounded but honest: *model calls and
 registered tools replay exactly; every other source of nondeterminism is detected
@@ -303,8 +308,15 @@ record/replay is M1 (most real agents stream, so the M1 demo needs it); faithful
 early-cancellation, case C3, is M3.
 
 **Concurrency fields are populated from M1** even though only M3 consumes them,
-so journals recorded in December remain replayable in Spring. The format carries
+so journals recorded under M1 remain replayable under M3. The format carries
 a version from the first commit.
+
+**Secrets never reach disk.** Journals are meant to be committed to a repo
+and shared, so request headers are persisted from an allowlist only
+(`content-type`, `accept`, provider version headers), and URL query parameters named
+like credentials (`key`, `api_key`, `token`, …) are replaced with `REDACTED`
+before hashing and storage. Response headers drop `set-cookie`. A test asserts
+that no recorded byte contains the API key used during recording.
 
 Bodies go in a **content-addressed blob store** — prompts are large and repeat
 heavily across steps, so deduplication is a real win. SQLite for the event
@@ -343,8 +355,9 @@ those is a vastly smaller problem.
 
 Hybrid, because neither half works alone:
 
-- **Structural identity** — `call_id` = (call site, loop iteration), scoped per
-  task. Survives reordering. Requires deterministic control flow between
+- **Structural identity** — `call_id` = (first user-code call site, occurrence
+  count). Per-task scoping is deferred to M3: LangGraph runs each node step in a
+  fresh task, so task identity is not stable until the scheduler makes it so. Survives reordering. Requires deterministic control flow between
   boundaries.
 - **Request hash** — validates that the structurally-matched event is really the
   same call. Catches the case where code changed underneath.
@@ -379,7 +392,8 @@ lost, and reproducing it requires the clock to *drive* the loop — which is the
 scheduler in §6.3.
 
 So **M1 ships the value-oracle clock restricted to single-task journals, and
-refuses loudly to replay any journal containing concurrent tasks.** (It comes
+refuses loudly to replay any journal whose boundary events overlap in time.**
+(Not "more than one task": LangGraph runs each sequential node in its own task.) (It comes
 nearly free: §5.4 patches `time` already.) M3 replaces it with a discrete-event
 clock fused into the scheduler. This honours §3a's no-silent-lies rule without
 dragging M3's hardest work forward, at the cost of the oracle being partly
@@ -443,7 +457,7 @@ loud on divergence. The pitch is one sentence — *your agent tests stop costing
 money and stop being flaky* — and requires nobody to care about the
 architecture.
 
-### 6.8 The benchmark (research half)
+### 6.8 The benchmark
 
 `agrepl` defines fidelity as `F = 1 − |D(E,E')|/|E|` and then proves the
 divergence set is empty because all values are served from the stored trace.
@@ -476,55 +490,61 @@ nothing to re-derive. Nothing needs retrofitting into the recorder.
 
 This also makes the suite cross-language: the six agents are written twice, in
 Python and TypeScript, so `TraceForge` and `reaatech/agent-replay` can be measured
-on identical cases. That doubling is genuine Spring work and is the main cost of
+on identical cases. That doubling is genuine extra work and is the main cost of
 covering three of the five competitors.
 
-This is the Spring 2027 project: self-contained, has five real systems to
-evaluate, needs no cluster, and the artifact that makes it possible already
-exists by then.
+### 6.9 Positioning against HTTP cassette libraries
+
+`vcrpy`/`pytest-recording` already make LLM tests free and offline, and they
+support `httpx2`. The question every reader will ask is *why not those*. The
+difference has to be shown, not asserted:
+
+- **A changed prompt is silently served the old response.** vcrpy's default
+  matcher ignores the body (verified, vcrpy 9.4: a replay sending a different
+  prompt receives the recorded reply with no error). This tool raises a
+  divergence with a field-level diff.
+- **Matching on body instead breaks on dynamic prompts.** Any timestamp in the
+  prompt (benchmark C6) defeats it. Structural identity (§6.4) does not.
+- **Local tools, the clock and randomness are invisible to a cassette.** Tool
+  side effects re-execute on every replay; here they are served.
+
+The M1 demo carries this as an executable side-by-side test, and the README
+leads with it.
 
 ---
 
 ## 7. Milestones
 
-| # | By | Contents |
-|---|----|----------|
-| M1 | ~2026-12-20 | `httpx` transport interception (§5.4), ambient recorder (§6.1a), journal + blob store, sequential record/replay including streaming, single-task clock (§6.5), replay socket guard and hole detection (§6.1b), one LangGraph tool adapter, pytest plugin, explicit-wrapping escape hatch, one real agent demo. Shippable. |
-| M2 | Jan 2027 | Divergence reporting (§6.6), further framework adapters, hardening across SDK versions. Public release; post to HN and r/LocalLLaMA. |
-| M3 | Spring 2027 | Concurrency scheduling (§6.3), discrete-event clock, early-cancellation fidelity, the benchmark (§6.8), the write-up. |
+| # | Contents |
+|---|----------|
+| M1 | `httpx`/`httpx2` transport interception (§5.4), secret redaction (§6.2), CI version matrix with install-time self-checks (§8), ambient recorder (§6.1a), journal + blob store, sequential record/replay including streaming, single-task clock (§6.5), replay socket guard and hole detection (§6.1b), one LangGraph tool adapter, pytest plugin, explicit-wrapping escape hatch, one real agent demo with the cassette side-by-side (§6.9). Shippable. |
+| M2 | Divergence reporting (§6.6), further framework adapters, hardening across SDK versions. Public release; post to HN and r/LocalLLaMA. |
+| M3 | Concurrency scheduling (§6.3), discrete-event clock, early-cancellation fidelity, the benchmark (§6.8) with its results table published in the README. |
 
-M1 is deliberately the least interesting version. It exists to be *shippable in
-four weeks* and to be in hand when approaching a research advisor in January.
-
-It is also tighter than it was before the target user was settled. Interception
-is more work than wrapping, and M1 absorbed the clock and the retry-level
-boundary along with it. **If December slips, the LangGraph tool adapter is the
-first thing to cut**: model-call replay alone, with local tools re-executed under
-the socket guard, is still shippable and still honest about what it does not
-capture.
+M1 is the first complete, releasable increment: sequential agents record and
+replay end to end, and every uncaptured source is reported. Nothing in it is
+cut for time. A milestone is done when its plan's Review Focus cases pass at
+both ends of the CI version matrix, not when a date arrives.
 
 ---
 
 ## 8. Risks
 
-- **Five prior tools, ~zero adoption.** This is the dominant risk and it is not
-  fully mitigable. It may indicate that people complain about flaky agent tests
-  and then do not install anything. *Mitigation:* lead with the pytest/CI pitch
-  rather than the architecture; measure adoption honestly after M2; if M2 lands
-  with no traction, the benchmark still salvages the research semester, so the
-  downside is bounded.
+- **Five prior tools, ~zero adoption.** No longer a project risk, because adoption
+  is not a success criterion (§1). It is kept as context: it is why §6.9
+  must prove the difference from cassette libraries rather than assume it.
 - **`TraceForge` is three days old and moving fast.** *Mitigation:* different
   language ecosystem (TS vs Python); watch the repo; if it ships Python
   bindings, reassess.
 - **Monkey-patching fragility** across `httpx` and SDK versions — now in M1
   rather than deferred, because the target user is on a framework (§5.4). This
-  risk got materially worse when that was settled. *Mitigation:* pin tested
-  version ranges in CI; `respx`, `vcrpy` and `freezegun` demonstrate the
-  transport API is stable enough to build on; explicit wrapping (§5.3) remains a
-  working fallback whenever a patch breaks.
-- **Timeline collides with job search and a final semester**, and M1 grew when
-  the target user turned out to be on a framework. *Mitigation:* the cut line is
-  named in §7; M3 is the research semester, not extra load.
+  risk got materially worse when that was settled. It has already happened once: the
+  SDKs moved from `httpx` to `httpx2` (§5.4). *Mitigation:* a CI matrix over the
+  lowest and latest supported versions of every patched library; contract tests
+  that exercise each patch point; and an install-time self-check that raises
+  `UnsupportedLibraryVersion` when a patch point is missing, so an upgrade fails
+  loudly instead of recording an empty journal. Explicit wrapping (§5.3) remains
+  a working fallback whenever a patch breaks.
 
 ---
 
@@ -534,7 +554,6 @@ capture.
   set is fixed in §6.2; physical layout, indexing and blob compression are open.
 - Precise interception points for `httpx`, `openai`, and `anthropic` SDK
   versions.
-- Secret redaction policy for journals that will be shared or committed.
 - Whether `TOOL` boundaries capture arguments by value or by content hash for
   large payloads.
 - Package and CLI naming.
