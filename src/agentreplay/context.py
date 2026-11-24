@@ -25,12 +25,12 @@ class Recorder:
 
     @classmethod
     def record_to(cls, path: Path) -> Recorder:
-        path = Path(path)
+        path = Path(path).absolute()  # fixed now, so a later chdir cannot split journal and blobs
         return cls(Journal.create(path), BlobStore(_blob_dir(path)), "record")
 
     @classmethod
     def replay_from(cls, path: Path) -> Recorder:
-        path = Path(path)
+        path = Path(path).absolute()
         return cls(Journal.open(path), BlobStore(_blob_dir(path)), "replay")
 
     def close(self) -> None:

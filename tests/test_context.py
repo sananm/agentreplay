@@ -52,3 +52,35 @@ def test_replay_from_reads_the_journal_and_blobs_that_record_to_wrote(tmp_path):
     replay = Recorder.replay_from(path)
     assert (replay.mode, replay.blobs.get(ref), replay.journal.events()) == ("replay", b"recorded response", [])
     replay.close()
+
+
+def test_relative_path_keeps_journal_and_blobs_together_after_a_chdir(tmp_path, monkeypatch):
+    # agents that chdir into a work dir must not split the recording across two directories
+    (tmp_path / "work").mkdir()
+    monkeypatch.chdir(tmp_path)
+    rec = Recorder.record_to("run.journal")
+    monkeypatch.chdir(tmp_path / "work")
+    ref = rec.blobs.put(b"recorded response")
+    rec.close()
+    assert (tmp_path / "run.journal.blobs" / ref).exists()
+
+
+@pytest.mark.asyncio
+async def test_beneath_in_one_task_does_not_hide_a_concurrent_sibling():
+    # one boundary's inner work must not suppress another task's clock/entropy journaling
+    inside = asyncio.Event()
+    release = asyncio.Event()
+
+    async def boundary():
+        with beneath():
+            inside.set()
+            await release.wait()
+
+    async def sibling():
+        await inside.wait()
+        seen = is_beneath()
+        release.set()
+        return seen
+
+    _, seen = await asyncio.gather(boundary(), sibling())
+    assert seen is False
