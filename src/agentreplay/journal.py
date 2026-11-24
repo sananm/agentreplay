@@ -10,9 +10,16 @@ from pathlib import Path
 from agentreplay.events import Chunk, ErrorInfo, Event
 
 JOURNAL_VERSION = 1
+# Stamped in the SQLite header (PRAGMA application_id), so any file can be identified without
+# reading a table whose shape a future version might change.
+_APPLICATION_ID = 0x41525031  # "ARP1"
 
 
 class UnsupportedJournalVersion(Exception):
+    pass
+
+
+class NotAJournal(Exception):
     pass
 
 
@@ -27,9 +34,9 @@ class Journal:
         if path.exists():
             raise FileExistsError(f"refusing to overwrite existing journal {path}")
         db = _connect(path)
-        db.execute("CREATE TABLE meta (journal_version INTEGER NOT NULL)")
-        db.execute("INSERT INTO meta VALUES (?)", (JOURNAL_VERSION,))
         db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+        db.execute(f"PRAGMA application_id = {_APPLICATION_ID}")
+        db.execute(f"PRAGMA user_version = {JOURNAL_VERSION}")
         return cls(db, JOURNAL_VERSION)
 
     @classmethod
@@ -38,13 +45,29 @@ class Journal:
         if not path.exists():  # sqlite3.connect would silently create an empty file
             raise FileNotFoundError(f"no journal at {path}")
         db = _connect(path)
-        (version,) = db.execute("SELECT journal_version FROM meta").fetchone()
+        try:
+            (app_id,) = db.execute("PRAGMA application_id").fetchone()
+            (version,) = db.execute("PRAGMA user_version").fetchone()
+        except sqlite3.DatabaseError:
+            app_id = None
+        if app_id != _APPLICATION_ID:
+            db.close()
+            raise NotAJournal(f"{path} is not an agentreplay journal")
         if version != JOURNAL_VERSION:
             db.close()
             raise UnsupportedJournalVersion(
                 f"{path} has journal_version {version}; this agentreplay reads version {JOURNAL_VERSION}"
             )
         return cls(db, version)
+
+    def close(self) -> None:
+        self._db.close()
+
+    def __enter__(self) -> Journal:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     def append(self, event: Event) -> None:
         self._db.execute(

@@ -11,6 +11,10 @@ from pathlib import Path
 _REF = re.compile(r"[0-9a-f]{64}")
 
 
+class CorruptBlob(Exception):
+    pass
+
+
 class BlobStore:
     def __init__(self, root: Path) -> None:
         self.root = Path(root)
@@ -31,4 +35,7 @@ class BlobStore:
         # refs are read from journals that may come from someone else; never let one name another path
         if not _REF.fullmatch(ref):
             raise ValueError(f"invalid blob ref {ref!r}: expected a sha256 hex digest")
-        return (self.root / ref).read_bytes()
+        data = (self.root / ref).read_bytes()
+        if hashlib.sha256(data).hexdigest() != ref:  # truncated or edited: never serve it as the recording
+            raise CorruptBlob(f"blob {ref} in {self.root} does not match its content hash")
+        return data

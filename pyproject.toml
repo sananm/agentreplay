@@ -23,6 +23,7 @@ dev = [
     "anthropic>=2.13.0",
     "langchain-core>=1.8.4",
     "langgraph>=1.2.24",
+    "langgraph-checkpoint>=4.3.2",  # direct, so lowest-direct also exercises the [langchain] extra's bound
     "vcrpy>=9.4.2",
 ]
 
