@@ -1,0 +1,70 @@
+"""Append-only, versioned event journal backed by SQLite."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sqlite3
+from pathlib import Path
+
+from agentreplay.events import Chunk, ErrorInfo, Event
+
+JOURNAL_VERSION = 1
+
+
+class UnsupportedJournalVersion(Exception):
+    pass
+
+
+class Journal:
+    def __init__(self, db: sqlite3.Connection, version: int) -> None:
+        self._db = db
+        self.version = version
+
+    @classmethod
+    def create(cls, path: Path) -> Journal:
+        path = Path(path)
+        if path.exists():
+            raise FileExistsError(f"refusing to overwrite existing journal {path}")
+        db = _connect(path)
+        db.execute("CREATE TABLE meta (journal_version INTEGER NOT NULL)")
+        db.execute("INSERT INTO meta VALUES (?)", (JOURNAL_VERSION,))
+        db.execute("CREATE TABLE events (seq INTEGER PRIMARY KEY, data TEXT NOT NULL)")
+        return cls(db, JOURNAL_VERSION)
+
+    @classmethod
+    def open(cls, path: Path) -> Journal:
+        path = Path(path)
+        if not path.exists():  # sqlite3.connect would silently create an empty file
+            raise FileNotFoundError(f"no journal at {path}")
+        db = _connect(path)
+        (version,) = db.execute("SELECT journal_version FROM meta").fetchone()
+        if version != JOURNAL_VERSION:
+            db.close()
+            raise UnsupportedJournalVersion(
+                f"{path} has journal_version {version}; this agentreplay reads version {JOURNAL_VERSION}"
+            )
+        return cls(db, version)
+
+    def append(self, event: Event) -> None:
+        self._db.execute(
+            "INSERT INTO events (seq, data) VALUES (?, ?)",
+            (event.seq, json.dumps(dataclasses.asdict(event))),
+        )
+
+    def events(self) -> list[Event]:
+        rows = self._db.execute("SELECT data FROM events ORDER BY seq").fetchall()
+        return [_decode(json.loads(data)) for (data,) in rows]
+
+
+def _connect(path: Path) -> sqlite3.Connection:
+    # autocommit: every append is durable on its own, so a crashed run stays replayable up to the crash
+    return sqlite3.connect(path, isolation_level=None)
+
+
+def _decode(d: dict) -> Event:
+    if d["error"] is not None:
+        d["error"] = ErrorInfo(**d["error"])
+    if d["chunks"] is not None:
+        d["chunks"] = tuple(Chunk(**c) for c in d["chunks"])
+    return Event(**d)
