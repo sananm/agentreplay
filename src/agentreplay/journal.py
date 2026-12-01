@@ -29,6 +29,7 @@ class Journal:
         self._db = db
         self.version = version
         self._lock = threading.Lock()  # sync clients in worker threads append to the same journal
+        self._batch_open = False
 
     @classmethod
     def create(cls, path: Path) -> Journal:
@@ -63,6 +64,10 @@ class Journal:
         return cls(db, version)
 
     def close(self) -> None:
+        with self._lock:
+            if self._batch_open:
+                self._db.execute("COMMIT")
+                self._batch_open = False
         self._db.close()
 
     def __enter__(self) -> Journal:
@@ -71,12 +76,20 @@ class Journal:
     def __exit__(self, *exc: object) -> None:
         self.close()
 
-    def append(self, event: Event) -> None:
+    def append(self, event: Event, durable: bool = True) -> None:
+        """durable=False batches the row (clock/entropy reads are frequent); it is committed with the next
+        durable append or on close, so a crash can lose only reads made after the last call."""
         with self._lock:
+            if not durable and not self._batch_open:
+                self._db.execute("BEGIN")
+                self._batch_open = True
             self._db.execute(
                 "INSERT INTO events (seq, data) VALUES (?, ?)",
                 (event.seq, json.dumps(dataclasses.asdict(event))),
             )
+            if durable and self._batch_open:
+                self._db.execute("COMMIT")
+                self._batch_open = False
 
     def events(self) -> list[Event]:
         with self._lock:

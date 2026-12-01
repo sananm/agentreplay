@@ -274,3 +274,20 @@ async def test_openai_streaming_replays_the_same_text(installed, journal):
     report = rec.report()
     rec.close()
     assert (recorded, replayed, report.divergences, report.unconsumed) == ("Refund issued", "Refund issued", [], [])
+
+
+@pytest.mark.asyncio
+async def test_gaps_measure_the_network_wait_not_the_consumers_own_work(journal):
+    class Instant(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for part in PARTS:
+                yield part  # the server sends everything at once
+
+    rec = Recorder.record_to(journal)
+    async with httpx.AsyncClient(transport=RecordingTransport(httpx.MockTransport(lambda r: httpx.Response(200, stream=Instant())), rec)) as c:
+        async with c.stream("GET", URL) as r:
+            async for _ in r.aiter_raw():
+                await asyncio.sleep(0.02)  # the consumer is slow
+    event = rec.journal.events()[0]
+    rec.close()
+    assert all(c.delta_us < 10_000 for c in event.chunks)  # faithful timing must not replay the consumer's pace
