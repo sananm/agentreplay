@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -28,6 +29,17 @@ class ReplayMiss(Exception):
         self.divergence = divergence
 
 
+def find_replay_miss(exc: BaseException) -> ReplayMiss | None:
+    """The ReplayMiss inside an exception an SDK wrapped it in (e.g. anthropic's APIConnectionError)."""
+    seen: set[int] = set()
+    while exc is not None and id(exc) not in seen:
+        if isinstance(exc, ReplayMiss):
+            return exc
+        seen.add(id(exc))
+        exc = exc.__cause__ or exc.__context__
+    return None
+
+
 @dataclass
 class ReplayReport:
     journal_path: Path | None
@@ -35,8 +47,8 @@ class ReplayReport:
     unconsumed: list[Event]
 
     def write(self, path: Path) -> None:
-        path = Path(path).resolve()
-        if self.journal_path is not None and path == Path(self.journal_path).resolve():
+        path = Path(path)
+        if self.journal_path is not None and _same_file(path, Path(self.journal_path)):
             raise ValueError(f"refusing to write the replay report over the journal {path}; replay never modifies it")
         report = {
             "journal": str(self.journal_path),
@@ -81,10 +93,26 @@ def _diff_json(old: Any, new: Any, path: str, out: list[str]) -> None:
                 out.append(f"{child}: added {_short(new[i])}")
             else:
                 _diff_json(old[i], new[i], child, out)
+    elif isinstance(old, str) and isinstance(new, str) and old != new:
+        # long prompts usually change near the end: show where, not just the shared opening
+        at = len(os.path.commonprefix([old, new]))
+        out.append(f"{path}: differs at char {at}: {_window(old, at)} → {_window(new, at)}")
     elif old != new:
         out.append(f"{path}: {_short(old)} → {_short(new)}")
+
+
+def _window(text: str, at: int) -> str:
+    start, end = max(0, at - 60), at + 80
+    return ("…" if start else "") + repr(text[start:end]) + ("…" if end < len(text) else "")
 
 
 def _short(value: Any) -> str:
     text = repr(value)
     return text if len(text) <= 200 else text[:197] + "..."
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    # samefile also catches hard links and case variants on case-insensitive filesystems
+    if a.exists() and b.exists():
+        return os.path.samefile(a, b)
+    return a.resolve() == b.resolve()

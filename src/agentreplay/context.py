@@ -27,6 +27,8 @@ class Recorder:
         self.path = path
         self.consumed: set[int] = set()  # seqs of recorded events already served on replay
         self.divergences: list[Divergence] = []
+        # Strict policy: after the first miss every later call re-raises it, so SDK retries add no divergences.
+        self.halted: Divergence | None = None
         self.site_counts: dict = {}  # per-run call_id occurrence counters
         self._ticks = itertools.count()  # one counter for arrivals and completions, so overlap is decidable
         self._seq = itertools.count()

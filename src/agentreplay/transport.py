@@ -224,21 +224,28 @@ class ReplayingTransport:
 
     def handle_request(self, request: Any) -> Any:
         request.read()
-        return self._serve(request)
+        return self._serve(request, sync=True)
 
     async def handle_async_request(self, request: Any) -> Any:
         await request.aread()
-        return self._serve(request)
+        return self._serve(request, sync=False)
 
-    def _serve(self, request: Any) -> Any:
+    def _serve(self, request: Any, sync: bool) -> Any:
+        if self._rec.halted is not None:
+            raise ReplayMiss(self._rec.halted)
         url = _redacted_url(request.url)
         identity = call_id(self._rec.site_counts)
         event = _matcher(self._rec).take(identity, request, url)
         package = importlib.import_module(type(request).__module__.split(".")[0])
+        failure = None
+        if event.error is not None and event.error.type != "HTTPStatusError":
+            failure = _recorded_exception(package, event.error, request)
         if event.response_blob is None:
-            raise _recorded_exception(package, event.error, request)
+            raise failure
         meta, body = unpack(self._rec.blobs.get(event.response_blob))
-        return package.Response(meta["status"], headers=meta["headers"], content=body)
+        # a stream, not preloaded content: raw reads work, and a recorded mid-body failure is re-raised mid-body
+        base = package.SyncByteStream if sync else package.AsyncByteStream
+        return package.Response(meta["status"], headers=meta["headers"], stream=_recorded_body_class(base, sync)(body, failure))
 
     def __enter__(self):
         return self
@@ -260,7 +267,8 @@ class ReplayingTransport:
 
 
 class _Matcher:
-    """call_id first (survives timestamps in prompts); request_hash validates it; FIFO by hash otherwise."""
+    """call_id first (survives a moved or reordered call site within a function); request_hash validates it;
+    FIFO by hash for calls with no structural match. A changed body, timestamps included, is request_changed."""
 
     def __init__(self, recorder: Recorder) -> None:
         self._rec = recorder
@@ -269,6 +277,7 @@ class _Matcher:
         self._by_hash: dict[str, collections.deque] = collections.defaultdict(collections.deque)
         for e in events:
             self._by_hash[e.request_hash].append(e)
+        self._served_to: dict[int, str] = {}  # seq -> call_id it was served to
         self._lock = threading.Lock()  # sync clients may replay from worker threads
 
     def take(self, identity: str, request: Any, url: str) -> Event:
@@ -276,29 +285,68 @@ class _Matcher:
         with self._lock:
             consumed = self._rec.consumed
             event = self._by_id.get(identity)
-            if event is not None and event.seq not in consumed:
+            if event is not None and event.seq in consumed:
+                # never fall back again: that would hand this call yet another call's response
+                self._miss(
+                    "unmatched_request", event.call_id, identity,
+                    f"the recording of {identity} was already served to {self._served_to[event.seq]} by request-hash "
+                    "fallback; the agent added or reordered a call before this one",
+                )
+            if event is not None:
                 if event.request_hash != observed_hash:
                     recorded = unpack(self._rec.blobs.get(event.request_blob))
                     observed = ({"method": request.method, "url": url}, request.content)
                     self._miss("request_changed", event.call_id, identity, diff_requests(recorded, observed))
-                consumed.add(event.seq)
-                return event
+                return self._consume(event, identity)
             queue = self._by_hash.get(observed_hash, collections.deque())
             while queue and queue[0].seq in consumed:
                 queue.popleft()
             if queue:
-                event = queue.popleft()
-                consumed.add(event.seq)
-                return event
+                return self._consume(queue.popleft(), identity)
             self._miss(
                 "unmatched_request", None, identity,
                 f"no recorded request matches {request.method} {url} (call_id {identity}); the agent made a call the recording does not have",
             )
 
+    def _consume(self, event: Event, identity: str) -> Event:
+        self._rec.consumed.add(event.seq)
+        self._served_to[event.seq] = identity
+        return event
+
     def _miss(self, kind: str, recorded: str | None, observed: str, detail: str) -> None:
         divergence = Divergence(kind=kind, call_site=call_site(), recorded=recorded, observed=observed, detail=detail)
         self._rec.divergences.append(divergence)
+        self._rec.halted = divergence
         raise ReplayMiss(divergence)
+
+
+@functools.cache
+def _recorded_body_class(base: type, sync: bool) -> type:
+    """A replayed body in the client's own httpx package: the recorded bytes, then any recorded failure."""
+
+    class RecordedBody(base):
+        def __init__(self, body: bytes, failure: Exception | None) -> None:
+            self._body, self._failure = body, failure
+
+    if sync:
+
+        def __iter__(self):
+            if self._body:
+                yield self._body
+            if self._failure is not None:
+                raise self._failure
+
+        RecordedBody.__iter__ = __iter__
+    else:
+
+        async def __aiter__(self):
+            if self._body:
+                yield self._body
+            if self._failure is not None:
+                raise self._failure
+
+        RecordedBody.__aiter__ = __aiter__
+    return RecordedBody
 
 
 _matcher_lock = threading.Lock()

@@ -1,12 +1,14 @@
 import json
+import os
 
+import anthropic
 import httpx
 import httpx2
 import openai
 import pytest
 
 from agentreplay.context import Recorder, use
-from agentreplay.divergence import ReplayMiss
+from agentreplay.divergence import ReplayMiss, find_replay_miss
 from agentreplay.transport import RecordingTransport, install, uninstall
 
 URL = "https://api.openai.com/v1/chat/completions"
@@ -186,4 +188,156 @@ async def test_divergence_inside_the_openai_sdk_surfaces_as_replay_miss(installe
     with use(rec), pytest.raises(ReplayMiss) as exc:
         await sdk_call(sdk(lambda r: httpx2.Response(500)), "refund 9999")
     assert exc.value.divergence.kind == "request_changed"
+    rec.close()
+
+
+MESSAGE = {
+    "id": "m1", "type": "message", "role": "assistant", "content": [], "model": "claude",
+    "stop_reason": "end_turn", "usage": {"input_tokens": 1, "output_tokens": 1},
+}
+
+
+async def anthropic_call(client, prompt):
+    return await client.messages.create(model="claude", max_tokens=8, messages=[{"role": "user", "content": prompt}])
+
+
+@pytest.mark.asyncio
+async def test_divergence_inside_the_anthropic_sdk_halts_replay_and_is_findable(installed, journal):
+    # anthropic wraps *any* transport exception in APIConnectionError and retries it
+    def client(handler):
+        return anthropic.AsyncAnthropic(
+            api_key="x", max_retries=1, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler))
+        )
+
+    rec = Recorder.record_to(journal)
+    with use(rec):
+        await anthropic_call(client(lambda r: httpx2.Response(200, json=MESSAGE)), "refund 8812")
+    rec.close()
+    rec = Recorder.replay_from(journal)
+    with use(rec), pytest.raises(Exception) as exc:
+        await anthropic_call(client(lambda r: httpx2.Response(500)), "refund 9999")
+    miss = find_replay_miss(exc.value)
+    assert miss is not None and miss.divergence.kind == "request_changed"
+    assert [d.kind for d in rec.report().divergences] == ["request_changed"]  # SDK retries add nothing
+    rec.close()
+
+
+def test_find_replay_miss_returns_none_for_unrelated_errors():
+    assert find_replay_miss(ValueError("x")) is None
+
+
+@pytest.mark.asyncio
+async def test_failure_while_reading_the_body_is_replayed_as_that_failure(installed, journal):
+    class BreaksMidBody(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b'{"partial":'
+            raise httpx.ReadError("peer closed connection")
+
+    with pytest.raises(httpx.ReadError):
+        await record(journal, lambda r: httpx.Response(200, stream=BreaksMidBody()), [{"m": 1}])
+    with pytest.raises(httpx.ReadError, match="peer closed"):
+        await replay(journal, [{"m": 1}])
+
+
+@pytest.mark.asyncio
+async def test_replayed_body_can_be_read_raw(installed, journal):
+    await record(journal, answer, [{"m": 1}])
+    rec = Recorder.replay_from(journal)
+    with use(rec):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(Network())) as c:
+            async with c.stream("POST", URL, json={"m": 1}) as r:
+                assert b"".join([chunk async for chunk in r.aiter_raw()]) == b'{"echo":{"m":1}}'
+    rec.close()
+
+
+async def step_x(c):
+    return await c.post(URL, json={"q": "same"})
+
+
+async def step_y(c):
+    return await c.post(URL, json={"q": "same"})
+
+
+async def step_z(c):
+    return await c.post(URL, json={"q": "same"})
+
+
+@pytest.mark.asyncio
+async def test_a_call_whose_recording_was_taken_by_hash_fallback_names_the_taker(installed, journal):
+    responses = iter([{"n": 0}, {"n": 1}])
+    rec = Recorder.record_to(journal)
+    with use(rec):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=next(responses)))) as c:
+            await step_x(c)
+            await step_y(c)
+    rec.close()
+    rec = Recorder.replay_from(journal)
+    with use(rec), pytest.raises(ReplayMiss) as exc:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(Network())) as c:
+            await step_z(c)  # a new step, identical request: takes step_x's recording by hash
+            await step_x(c)
+    assert "step_z" in exc.value.divergence.detail and "step_x" in exc.value.divergence.detail
+    rec.close()
+
+
+async def ask_twice_at_one_site(c):
+    return [await c.post(URL, json={"q": "same"}) for _ in range(2)]
+
+
+@pytest.mark.asyncio
+async def test_hash_fallback_serves_identical_requests_in_recorded_order(installed, journal):
+    responses = iter([{"n": 0}, {"n": 1}])
+    rec = Recorder.record_to(journal)
+    with use(rec):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json=next(responses)))) as c:
+            await ask_twice_at_one_site(c)
+    rec.close()
+    rec = Recorder.replay_from(journal)
+    with use(rec):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(Network())) as c:
+            moved = [await c.post(URL, json={"q": "same"}) for _ in range(2)]  # moved: hash fallback only
+    assert [r.json()["n"] for r in moved] == [0, 1]
+    rec.close()
+
+
+@pytest.mark.asyncio
+async def test_sdk_retry_sequence_replays_attempt_for_attempt(installed, journal):
+    attempts = iter([503, 503, 200])
+
+    def flaky(request):
+        status = next(attempts)
+        body = CHAT if status == 200 else {"error": "busy"}
+        return httpx2.Response(status, headers={"retry-after-ms": "1"}, json=body)
+
+    def sdk(handler):
+        return openai.AsyncOpenAI(api_key="x", max_retries=2, http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(handler)))
+
+    rec = Recorder.record_to(journal)
+    with use(rec):
+        await sdk_call(sdk(flaky), "refund 8812")
+    rec.close()
+    rec = Recorder.replay_from(journal)
+    with use(rec):
+        result = await sdk_call(sdk(lambda r: httpx2.Response(500)), "refund 8812")
+    assert (result.id, rec.report().unconsumed) == ("c1", [])
+    rec.close()
+
+
+@pytest.mark.asyncio
+async def test_diff_of_a_long_prompt_shows_the_part_that_changed(installed, journal):
+    preamble = "You are a careful refunds assistant. " * 60
+    await record(journal, answer, [{"system": preamble + "user id 1111"}])
+    with pytest.raises(ReplayMiss) as exc:
+        await replay(journal, [{"system": preamble + "user id 2222"}])
+    assert "1111" in exc.value.divergence.detail and "2222" in exc.value.divergence.detail
+
+
+@pytest.mark.asyncio
+async def test_report_refuses_another_name_for_the_journal_file(installed, journal, tmp_path):
+    await record(journal, answer, [{"m": 1}])
+    alias = tmp_path / "alias.journal"
+    os.link(journal, alias)  # a hard link (or a case variant on macOS) names the same file
+    _, rec = await replay(journal, [{"m": 1}])
+    with pytest.raises(ValueError, match="journal"):
+        rec.report().write(alias)
     rec.close()
