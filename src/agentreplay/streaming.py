@@ -12,6 +12,9 @@ from collections.abc import AsyncIterator, Iterator
 from agentreplay.events import Chunk
 
 _real_perf_ns = time.perf_counter_ns  # deltas measure real time even after a virtual clock patches time
+# faithful timing exists to pace a replay in real time, which the replay clock's instant sleeps would undo
+_real_sleep = time.sleep
+_real_asyncio_sleep = asyncio.sleep
 
 
 class ChunkRecorder:
@@ -55,7 +58,7 @@ def iter_chunks(body: bytes, chunks: tuple[Chunk, ...], faithful_timing: bool = 
     """The recorded chunks of a body; with faithful_timing, each after its recorded wait."""
     for chunk, part in zip(chunks, split(body, chunks)):
         if faithful_timing:
-            time.sleep(chunk.delta_us / 1e6)  # looked up at call time: instant under the replay clock
+            _real_sleep(chunk.delta_us / 1e6)
         yield part
 
 
@@ -63,5 +66,5 @@ async def replay_stream(body: bytes, chunks: tuple[Chunk, ...], faithful_timing:
     """The recorded chunks of a body; with faithful_timing, each after its recorded wait."""
     for chunk, part in zip(chunks, split(body, chunks)):
         if faithful_timing:
-            await asyncio.sleep(chunk.delta_us / 1e6)  # looked up at call time: instant under the replay clock
+            await _real_asyncio_sleep(chunk.delta_us / 1e6)
         yield part

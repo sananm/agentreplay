@@ -1,7 +1,13 @@
 import asyncio
 import dataclasses
 import datetime
+import io
+import logging
+import pickle
+import sqlite3
+import sys
 import time
+import types
 from time import time as early_time  # a library-style import-time binding, rebound by install_clock
 
 import httpx
@@ -17,7 +23,14 @@ from agentreplay.journal import Journal
 from agentreplay.streaming import replay_stream
 from agentreplay.transport import install, uninstall
 
-REAL_PERF_COUNTER = time.perf_counter  # captured before any install; never measure with a patched clock
+# held in a tuple: install_clock rebinds module globals that *are* clock functions (freezegun-style), tuples it leaves
+_REAL = (time.perf_counter, time.time, time.monotonic, datetime.datetime)
+
+
+def REAL_PERF_COUNTER():
+    return _REAL[0]()  # never measure with a patched clock
+
+
 URL = "https://api.openai.com/v1/chat/completions"
 CHAT = {"id": "c1", "object": "chat.completion", "created": 0, "model": "m", "choices": []}
 
@@ -196,18 +209,6 @@ async def test_faithful_timing_waits_the_recorded_gaps_without_a_virtual_clock()
     assert REAL_PERF_COUNTER() - start >= 0.09
 
 
-def test_faithful_timing_is_instant_under_the_replay_clock(patched, journal):
-    run_recorded(journal, lambda: None)
-    chunks = (Chunk(delta_us=1_000_000, size=1), Chunk(delta_us=1_000_000, size=1))
-
-    async def consume():
-        return [c async for c in replay_stream(b"ab", chunks, faithful_timing=True)]
-
-    start = REAL_PERF_COUNTER()
-    assert run_replayed(journal, lambda: asyncio.run(consume()))[0] == [b"a", b"b"]
-    assert REAL_PERF_COUNTER() - start < 0.1
-
-
 def _event(seq, arrival, completion, task="Task-1"):
     return Event(
         seq=seq, arrival_index=arrival, completion_index=completion, call_id=f"agent:step+0#{seq}", kind="LLM",
@@ -240,11 +241,10 @@ def test_sequential_multi_task_journal_is_accepted(journal):  # Review Focus
 )
 def test_overlapping_journal_is_refused_before_patching_with_a_message_naming_m3(journal, events):  # Review Focus
     rec = Recorder.replay_from(_journal_of(journal, *[_event(*e) for e in events]))
-    real_time = time.time
     with pytest.raises(ConcurrentJournalRefused, match="M3"):
         install_clock(rec)
     rec.close()
-    assert time.time is real_time
+    assert time.time is _REAL[1]
 
 
 def test_clock_reads_while_a_stream_is_being_read_are_not_concurrency(patched, journal):
@@ -261,3 +261,146 @@ def test_clock_reads_while_a_stream_is_being_read_are_not_concurrency(patched, j
     recorded, _ = run_recorded(journal, agent)
     replayed, report = run_replayed(journal, agent)
     assert (replayed, report.unconsumed) == (recorded, [])
+
+
+# --- review findings ---------------------------------------------------------------------------------
+
+
+def test_datetimes_pickle_while_installed_and_load_after_uninstall(patched, journal):
+    stamp = run_recorded(journal, lambda: datetime.datetime.now())[0]
+    install_clock(None)
+    blobs = [pickle.dumps(stamp), pickle.dumps(datetime.datetime(2026, 1, 1, 12, 0))]
+    uninstall_clock()
+    loaded = [pickle.loads(b) for b in blobs]
+    assert loaded == [stamp, _REAL[3](2026, 1, 1, 12, 0)]
+    assert [type(d) for d in loaded] == [_REAL[3], _REAL[3]]
+
+
+def test_datetimes_built_while_installed_are_real_datetimes(patched):
+    install_clock(None)
+    made = [
+        datetime.datetime(2026, 1, 1),
+        datetime.datetime.fromtimestamp(0),
+        datetime.datetime.fromisoformat("2026-01-01T00:00:00"),
+        datetime.datetime.strptime("2026", "%Y"),
+        datetime.datetime(2026, 1, 1) + datetime.timedelta(days=1),
+        datetime.datetime.now(),
+    ]
+    uninstall_clock()
+    assert {type(d) for d in made} == {_REAL[3]}  # serializers (orjson, checkpoint codecs) see the real type
+
+
+def test_install_survives_module_globals_whose_hash_raises(patched, monkeypatch):
+    class Proxy:  # like flask's `request` LocalProxy outside a request
+        def __hash__(self):
+            raise RuntimeError("working outside of request context")
+
+    module = types.ModuleType("proxy_holder")
+    module.request = Proxy()
+    monkeypatch.setitem(sys.modules, "proxy_holder", module)
+    install_clock(None)
+    assert time.time is not _REAL[1]  # fully installed, not half-done
+    uninstall_clock()
+    assert time.time is _REAL[1]
+
+
+def test_stdlib_early_bindings_are_left_alone(patched):
+    import queue
+
+    install_clock(None)
+    assert queue.time is _REAL[2]  # queue's own timeout clock: `from time import monotonic as time`
+    uninstall_clock()
+
+
+def test_a_clock_read_from_another_task_during_an_in_flight_call_is_refused(journal):
+    call = _event(0, 0, 3, "Task-1")
+    read = dataclasses.replace(_event(1, 1, 2, "Task-2"), kind="TIME", value='{"fn": "time.time", "value": 0}')
+    rec = Recorder.replay_from(_journal_of(journal, call, read))
+    with pytest.raises(ConcurrentJournalRefused, match="M3"):
+        install_clock(rec)
+    rec.close()
+
+
+def test_logging_does_not_change_the_recorded_clock_stream(patched, journal):
+    log = logging.getLogger("agent-under-test")
+    handler = logging.StreamHandler(io.StringIO())
+    log.addHandler(handler)
+
+    def agent():
+        log.debug("thinking")  # on Python 3.11/3.12 each LogRecord reads time.time()
+        return time.time()
+
+    try:
+        log.setLevel(logging.DEBUG)
+        recorded, _ = run_recorded(journal, agent)
+        log.setLevel(logging.WARNING)
+        replayed, report = run_replayed(journal, agent)
+    finally:
+        log.removeHandler(handler)
+    assert (replayed, report.divergences, report.unconsumed) == (recorded, [], [])
+
+
+def test_a_read_from_a_different_library_function_names_it(patched, journal):
+    def from_one_library():
+        return time.time()
+
+    def from_another_library():
+        return time.time()
+
+    run_recorded(journal, lambda: from_one_library())
+    with pytest.raises(ReplayMiss, match="from_one_library"):
+        run_replayed(journal, lambda: from_another_library())
+
+
+@pytest.mark.parametrize(
+    "read",
+    [
+        lambda: time.strftime("%Y-%m-%d %H:%M:%S"),
+        lambda: time.localtime(),
+        lambda: time.gmtime(),
+        lambda: time.ctime(),
+        lambda: time.asctime(),
+        lambda: time.time_ns(),
+        lambda: time.monotonic_ns(),
+        lambda: time.perf_counter(),
+        lambda: time.perf_counter_ns(),
+        lambda: datetime.date.today(),
+    ],
+    ids=["strftime", "localtime", "gmtime", "ctime", "asctime", "time_ns", "monotonic_ns", "perf_counter",
+         "perf_counter_ns", "date.today"],
+)
+def test_other_clock_sources_are_recorded_and_served(patched, journal, read):
+    recorded, events = run_recorded(journal, read)
+    replayed, report = run_replayed(journal, read)
+    assert (replayed, report.unconsumed, len(events) >= 1) == (recorded, [], True)
+
+
+def test_clock_rows_are_batched_until_the_next_call_but_never_lost(patched, journal):
+    def agent():
+        for _ in range(3):
+            time.time()
+
+    rec = Recorder.record_to(journal)
+    install_clock(rec)
+    with use(rec):
+        agent()
+        other = sqlite3.connect(journal)  # a second reader sees only committed rows
+        try:
+            assert other.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 0
+        finally:
+            other.close()
+    rec.close()  # closing commits the batch
+    with Journal.open(journal) as j:
+        assert len(j.events()) == 3
+
+
+def test_faithful_timing_waits_for_real_even_under_the_replay_clock(patched, journal):
+    run_recorded(journal, lambda: None)
+    chunks = (Chunk(delta_us=50_000, size=1), Chunk(delta_us=50_000, size=1))
+
+    async def consume():
+        return [c async for c in replay_stream(b"ab", chunks, faithful_timing=True)]
+
+    start = REAL_PERF_COUNTER()
+    assert run_replayed(journal, lambda: asyncio.run(consume()))[0] == [b"a", b"b"]
+    assert REAL_PERF_COUNTER() - start >= 0.09
