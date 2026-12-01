@@ -12,10 +12,10 @@ import threading
 import time
 from typing import Any
 
-from agentreplay.context import Recorder, active, beneath
-from agentreplay.divergence import Divergence, ReplayMiss, diff_requests
+from agentreplay.context import Recorder, active, beneath, current_task_name
+from agentreplay.divergence import ReplayMiss, diff_requests
 from agentreplay.events import Chunk, ErrorInfo, Event
-from agentreplay.identity import call_id, call_site, request_hash
+from agentreplay.identity import call_id, request_hash
 from agentreplay.streaming import ChunkRecorder, iter_chunks, replay_stream
 
 _real_time = time.time  # boundary timestamps read the real clock, never a patched one
@@ -148,7 +148,7 @@ class _Call:
                 terminated_early=early and exc is None,
                 started_at=self._started,
                 ended_at=_real_time(),
-                task_id=_task_name(),
+                task_id=current_task_name(),
                 parent_task_id=None,  # asyncio does not record a task's parent; needs a task factory
                 provenance="transport",
             )
@@ -174,6 +174,7 @@ def _tee_class(base: type, sync: bool) -> type:
             chunks = iter(self._inner)
             while True:
                 try:
+                    self._parts.waiting()
                     with beneath():
                         chunk = next(chunks)
                 except StopIteration:
@@ -199,6 +200,7 @@ def _tee_class(base: type, sync: bool) -> type:
             chunks = self._inner.__aiter__()
             while True:
                 try:
+                    self._parts.waiting()
                     with beneath():
                         chunk = await chunks.__anext__()
                 except StopAsyncIteration:
@@ -260,7 +262,7 @@ class ReplayingTransport:
                 )
         # a stream, not preloaded content: raw reads work, and a recorded mid-body failure is re-raised mid-body
         base = package.SyncByteStream if sync else package.AsyncByteStream
-        stream = _recorded_body_class(base, sync)(body, chunks, failure, overrun)
+        stream = _recorded_body_class(base, sync)(body, chunks, failure, overrun, self._rec.faithful_timing)
         return package.Response(meta["status"], headers=meta["headers"], stream=stream)
 
     def __enter__(self):
@@ -330,10 +332,7 @@ class _Matcher:
         return event
 
     def miss(self, kind: str, recorded: str | None, observed: str, detail: str) -> None:
-        divergence = Divergence(kind=kind, call_site=call_site(), recorded=recorded, observed=observed, detail=detail)
-        self._rec.divergences.append(divergence)
-        self._rec.halted = divergence
-        raise ReplayMiss(divergence)
+        self._rec.diverge(kind, recorded, observed, detail)
 
 
 @functools.cache
@@ -341,8 +340,11 @@ def _recorded_body_class(base: type, sync: bool) -> type:
     """A replayed body in the client's own httpx package: the recorded bytes, then any recorded failure."""
 
     class RecordedBody(base):
-        def __init__(self, body: bytes, chunks: tuple[Chunk, ...], failure: Exception | None, overrun: Any) -> None:
+        def __init__(
+            self, body: bytes, chunks: tuple[Chunk, ...], failure: Exception | None, overrun: Any, faithful: bool = False
+        ) -> None:
             self._body, self._chunks, self._failure, self._overrun = body, chunks, failure, overrun
+            self._faithful = faithful
 
         def _after_last_part(self) -> None:
             if self._failure is not None:
@@ -354,14 +356,14 @@ def _recorded_body_class(base: type, sync: bool) -> type:
 
         def __iter__(self):
             # through the shared streaming helpers, so replay timing options reach every client
-            yield from (part for part in iter_chunks(self._body, self._chunks) if part)
+            yield from (part for part in iter_chunks(self._body, self._chunks, self._faithful) if part)
             self._after_last_part()
 
         RecordedBody.__iter__ = __iter__
     else:
 
         async def __aiter__(self):
-            async for part in replay_stream(self._body, self._chunks):
+            async for part in replay_stream(self._body, self._chunks, self._faithful):
                 if part:
                     yield part
             self._after_last_part()
@@ -395,14 +397,6 @@ def _redacted_url(url: Any) -> str:
     if url.userinfo:
         url = url.copy_with(userinfo=b"")
     return str(url)
-
-
-def _task_name() -> str | None:
-    try:
-        task = asyncio.current_task()
-    except RuntimeError:  # sync client, no running loop
-        return None
-    return task.get_name() if task is not None else None
 
 
 _patched: dict[type, Any] = {}

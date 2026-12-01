@@ -33,7 +33,7 @@ class Event:
     kind: Kind
     outcome: Outcome
     request_hash: str
-    request_blob: str
+    request_blob: str | None  # None for clock/entropy reads, which carry their value inline
     response_blob: str | None  # None on exception
     error: ErrorInfo | None  # None on ok
     chunks: tuple[Chunk, ...] | None  # None if not streamed
@@ -43,3 +43,4 @@ class Event:
     task_id: str | None
     parent_task_id: str | None
     provenance: Provenance
+    value: str | None = None  # JSON value of a TIME/RAND read, stored inline so reads create no blob files

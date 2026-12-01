@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import itertools
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -10,7 +11,8 @@ from pathlib import Path
 from typing import Literal
 
 from agentreplay.blobs import BlobStore
-from agentreplay.divergence import Divergence, ReplayReport
+from agentreplay.divergence import Divergence, ReplayMiss, ReplayReport
+from agentreplay.identity import call_site
 from agentreplay.journal import Journal
 
 Mode = Literal["record", "replay"]
@@ -29,6 +31,7 @@ class Recorder:
         self.divergences: list[Divergence] = []
         # Strict policy: after the first miss every later call re-raises it, so SDK retries add no divergences.
         self.halted: Divergence | None = None
+        self.faithful_timing = False  # replay streamed chunks with their recorded gaps
         self.site_counts: dict = {}  # per-run call_id occurrence counters
         self._ticks = itertools.count()  # one counter for arrivals and completions, so overlap is decidable
         self._seq = itertools.count()
@@ -49,6 +52,13 @@ class Recorder:
         path = Path(path).absolute()
         return cls(Journal.open(path), BlobStore(_blob_dir(path)), "replay", path)
 
+    def diverge(self, kind: str, recorded: str | None, observed: str, detail: str) -> None:
+        """Record a divergence, halt replay (strict policy) and raise it at the user's call site."""
+        divergence = Divergence(kind=kind, call_site=call_site(), recorded=recorded, observed=observed, detail=detail)
+        self.divergences.append(divergence)
+        self.halted = divergence
+        raise ReplayMiss(divergence)
+
     def report(self) -> ReplayReport:
         unconsumed = [e for e in self.journal.events() if e.seq not in self.consumed]
         return ReplayReport(self.path, list(self.divergences), unconsumed)
@@ -60,6 +70,14 @@ class Recorder:
 def _blob_dir(journal_path: Path) -> Path:
     # blobs sit beside the journal, so the pair can be committed and shared together
     return journal_path.with_name(journal_path.name + ".blobs")
+
+
+def current_task_name() -> str | None:
+    try:
+        task = asyncio.current_task()
+    except RuntimeError:  # sync code, no running loop
+        return None
+    return task.get_name() if task is not None else None
 
 
 def active() -> Recorder | None:
