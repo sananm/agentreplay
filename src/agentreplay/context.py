@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Literal
 
 from agentreplay.blobs import BlobStore
+from agentreplay.divergence import Divergence, ReplayReport
 from agentreplay.journal import Journal
 
 Mode = Literal["record", "replay"]
@@ -19,10 +20,15 @@ _beneath: ContextVar[bool] = ContextVar("agentreplay_beneath", default=False)
 
 
 class Recorder:
-    def __init__(self, journal: Journal, blobs: BlobStore, mode: Mode) -> None:
+    def __init__(self, journal: Journal, blobs: BlobStore, mode: Mode, path: Path | None = None) -> None:
         self.journal = journal
         self.blobs = blobs
         self.mode = mode
+        self.path = path
+        self.consumed: set[int] = set()  # seqs of recorded events already served on replay
+        self.divergences: list[Divergence] = []
+        # Strict policy: after the first miss every later call re-raises it, so SDK retries add no divergences.
+        self.halted: Divergence | None = None
         self.site_counts: dict = {}  # per-run call_id occurrence counters
         self._ticks = itertools.count()  # one counter for arrivals and completions, so overlap is decidable
         self._seq = itertools.count()
@@ -36,12 +42,16 @@ class Recorder:
     @classmethod
     def record_to(cls, path: Path) -> Recorder:
         path = Path(path).absolute()  # fixed now, so a later chdir cannot split journal and blobs
-        return cls(Journal.create(path), BlobStore(_blob_dir(path)), "record")
+        return cls(Journal.create(path), BlobStore(_blob_dir(path)), "record", path)
 
     @classmethod
     def replay_from(cls, path: Path) -> Recorder:
         path = Path(path).absolute()
-        return cls(Journal.open(path), BlobStore(_blob_dir(path)), "replay")
+        return cls(Journal.open(path), BlobStore(_blob_dir(path)), "replay", path)
+
+    def report(self) -> ReplayReport:
+        unconsumed = [e for e in self.journal.events() if e.seq not in self.consumed]
+        return ReplayReport(self.path, list(self.divergences), unconsumed)
 
     def close(self) -> None:
         self.journal.close()

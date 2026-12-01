@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import functools
 import importlib
 import importlib.metadata
 import json
+import threading
 import time
 from typing import Any
 
 from agentreplay.context import Recorder, active, beneath
+from agentreplay.divergence import Divergence, ReplayMiss, diff_requests
 from agentreplay.events import ErrorInfo, Event
-from agentreplay.identity import call_id, request_hash
+from agentreplay.identity import call_id, call_site, request_hash
 
 _real_time = time.time  # boundary timestamps read the real clock, never a patched one
 
@@ -213,6 +216,158 @@ def _tee_class(base: type, sync: bool) -> type:
     return Tee
 
 
+class ReplayingTransport:
+    """Serves recorded responses; never opens a connection (spec §6.1b)."""
+
+    def __init__(self, recorder: Recorder) -> None:
+        self._rec = recorder
+
+    def handle_request(self, request: Any) -> Any:
+        request.read()
+        return self._serve(request, sync=True)
+
+    async def handle_async_request(self, request: Any) -> Any:
+        await request.aread()
+        return self._serve(request, sync=False)
+
+    def _serve(self, request: Any, sync: bool) -> Any:
+        if self._rec.halted is not None:
+            raise ReplayMiss(self._rec.halted)
+        url = _redacted_url(request.url)
+        identity = call_id(self._rec.site_counts)
+        event = _matcher(self._rec).take(identity, request, url)
+        package = importlib.import_module(type(request).__module__.split(".")[0])
+        failure = None
+        if event.error is not None and event.error.type != "HTTPStatusError":
+            failure = _recorded_exception(package, event.error, request)
+        if event.response_blob is None:
+            raise failure
+        meta, body = unpack(self._rec.blobs.get(event.response_blob))
+        # a stream, not preloaded content: raw reads work, and a recorded mid-body failure is re-raised mid-body
+        base = package.SyncByteStream if sync else package.AsyncByteStream
+        return package.Response(meta["status"], headers=meta["headers"], stream=_recorded_body_class(base, sync)(body, failure))
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        pass
+
+    def close(self):
+        pass
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def aclose(self):
+        pass
+
+
+class _Matcher:
+    """call_id first (survives a moved or reordered call site within a function); request_hash validates it;
+    FIFO by hash for calls with no structural match. A changed body, timestamps included, is request_changed."""
+
+    def __init__(self, recorder: Recorder) -> None:
+        self._rec = recorder
+        events = [e for e in recorder.journal.events() if e.provenance == "transport"]
+        self._by_id = {e.call_id: e for e in events}
+        self._by_hash: dict[str, collections.deque] = collections.defaultdict(collections.deque)
+        for e in events:
+            self._by_hash[e.request_hash].append(e)
+        self._served_to: dict[int, str] = {}  # seq -> call_id it was served to
+        self._lock = threading.Lock()  # sync clients may replay from worker threads
+
+    def take(self, identity: str, request: Any, url: str) -> Event:
+        observed_hash = request_hash(request.method, url, request.content)
+        with self._lock:
+            consumed = self._rec.consumed
+            event = self._by_id.get(identity)
+            if event is not None and event.seq in consumed:
+                # never fall back again: that would hand this call yet another call's response
+                self._miss(
+                    "unmatched_request", event.call_id, identity,
+                    f"the recording of {identity} was already served to {self._served_to[event.seq]} by request-hash "
+                    "fallback; the agent added or reordered a call before this one",
+                )
+            if event is not None:
+                if event.request_hash != observed_hash:
+                    recorded = unpack(self._rec.blobs.get(event.request_blob))
+                    observed = ({"method": request.method, "url": url}, request.content)
+                    self._miss("request_changed", event.call_id, identity, diff_requests(recorded, observed))
+                return self._consume(event, identity)
+            queue = self._by_hash.get(observed_hash, collections.deque())
+            while queue and queue[0].seq in consumed:
+                queue.popleft()
+            if queue:
+                return self._consume(queue.popleft(), identity)
+            self._miss(
+                "unmatched_request", None, identity,
+                f"no recorded request matches {request.method} {url} (call_id {identity}); the agent made a call the recording does not have",
+            )
+
+    def _consume(self, event: Event, identity: str) -> Event:
+        self._rec.consumed.add(event.seq)
+        self._served_to[event.seq] = identity
+        return event
+
+    def _miss(self, kind: str, recorded: str | None, observed: str, detail: str) -> None:
+        divergence = Divergence(kind=kind, call_site=call_site(), recorded=recorded, observed=observed, detail=detail)
+        self._rec.divergences.append(divergence)
+        self._rec.halted = divergence
+        raise ReplayMiss(divergence)
+
+
+@functools.cache
+def _recorded_body_class(base: type, sync: bool) -> type:
+    """A replayed body in the client's own httpx package: the recorded bytes, then any recorded failure."""
+
+    class RecordedBody(base):
+        def __init__(self, body: bytes, failure: Exception | None) -> None:
+            self._body, self._failure = body, failure
+
+    if sync:
+
+        def __iter__(self):
+            if self._body:
+                yield self._body
+            if self._failure is not None:
+                raise self._failure
+
+        RecordedBody.__iter__ = __iter__
+    else:
+
+        async def __aiter__(self):
+            if self._body:
+                yield self._body
+            if self._failure is not None:
+                raise self._failure
+
+        RecordedBody.__aiter__ = __aiter__
+    return RecordedBody
+
+
+_matcher_lock = threading.Lock()
+
+
+def _matcher(recorder: Recorder) -> _Matcher:
+    with _matcher_lock:
+        matcher = getattr(recorder, "_http_matcher", None)
+        if matcher is None:
+            matcher = recorder._http_matcher = _Matcher(recorder)
+        return matcher
+
+
+def _recorded_exception(package: Any, error: ErrorInfo, request: Any) -> Exception:
+    cls = getattr(package, error.type, None)
+    if isinstance(cls, type) and issubclass(cls, package.RequestError):
+        return cls(error.message, request=request)
+    # shortcut: a non-httpx exception from a custom transport replays as TransportError; reproduce it exactly if needed
+    return package.TransportError(f"{error.type}: {error.message}", request=request)
+
+
 def _redacted_url(url: Any) -> str:
     for name in {k for k in url.params.keys() if any(f in k.lower() for f in _SECRET_FRAGMENTS)}:
         url = url.copy_set_param(name, "REDACTED")
@@ -270,8 +425,10 @@ def _wrap(original):
     def _transport_for_url(self, url):
         transport = original(self, url)
         recorder = active()
-        if recorder is None or recorder.mode != "record":
+        if recorder is None:
             return transport
+        if recorder.mode == "replay":
+            return ReplayingTransport(recorder)  # the real transport is never used on replay
         return RecordingTransport(transport, recorder)
 
     return _transport_for_url
