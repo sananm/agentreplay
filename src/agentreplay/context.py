@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -22,6 +23,15 @@ class Recorder:
         self.journal = journal
         self.blobs = blobs
         self.mode = mode
+        self.site_counts: dict = {}  # per-run call_id occurrence counters
+        self._ticks = itertools.count()  # one counter for arrivals and completions, so overlap is decidable
+        self._seq = itertools.count()
+
+    def tick(self) -> int:
+        return next(self._ticks)
+
+    def next_seq(self) -> int:
+        return next(self._seq)
 
     @classmethod
     def record_to(cls, path: Path) -> Recorder:
