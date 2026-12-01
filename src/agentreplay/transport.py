@@ -16,6 +16,7 @@ from agentreplay.context import Recorder, active, beneath
 from agentreplay.divergence import Divergence, ReplayMiss, diff_requests
 from agentreplay.events import ErrorInfo, Event
 from agentreplay.identity import call_id, call_site, request_hash
+from agentreplay.streaming import ChunkRecorder, iter_chunks
 
 _real_time = time.time  # boundary timestamps read the real clock, never a patched one
 
@@ -104,14 +105,18 @@ class _Call:
         # Never buffer: an SSE or long-poll body may never end, so the client reads it live while we copy it.
         package = importlib.import_module(type(response).__module__.split(".")[0])
         base = package.SyncByteStream if sync else package.AsyncByteStream
-        stream = _tee_class(base, sync)(response.stream, lambda body, exc, early: self.finish(response, body, exc, early))
+        stream = _tee_class(base, sync)(response.stream, lambda parts, exc, early: self.finish(response, parts, exc, early))
         return type(response)(response.status_code, headers=response.headers, stream=stream, extensions=response.extensions)
 
-    def finish(self, response: Any = None, body: bytes = b"", exc: BaseException | None = None, early: bool = False) -> None:
+    def finish(
+        self, response: Any = None, parts: ChunkRecorder | None = None, exc: BaseException | None = None, early: bool = False
+    ) -> None:
         if self._done:
             return
         self._done = True
         rec, request = self._rec, self._request
+        parts = parts or ChunkRecorder()
+        body = parts.body
         url = _redacted_url(request.url)
         kept = [(k.lower(), v) for k, v in request.headers.multi_items() if k.lower() in _KEEP_REQUEST_HEADERS]
         request_blob = rec.blobs.put(pack({"method": request.method, "url": url, "headers": kept}, request.content))
@@ -139,7 +144,7 @@ class _Call:
                 request_blob=request_blob,
                 response_blob=response_blob,
                 error=error,
-                chunks=None,  # shortcut: the body is stored whole; chunk boundaries and timings come with streaming support
+                chunks=parts.chunks(rec.blobs, cut_short=early and exc is None),
                 terminated_early=early and exc is None,
                 started_at=self._started,
                 ended_at=_real_time(),
@@ -156,12 +161,12 @@ def _tee_class(base: type, sync: bool) -> type:
 
     class Tee(base):
         def __init__(self, inner: Any, done: Any) -> None:
-            self._inner, self._done, self._chunks, self._finished = inner, done, [], False
+            self._inner, self._done, self._parts, self._finished = inner, done, ChunkRecorder(), False
 
         def _finish(self, exc: BaseException | None = None, early: bool = False) -> None:
             if not self._finished:
                 self._finished = True
-                self._done(b"".join(self._chunks), exc, early)
+                self._done(self._parts, exc, early)
 
     if sync:
 
@@ -176,7 +181,7 @@ def _tee_class(base: type, sync: bool) -> type:
                 except Exception as exc:
                     self._finish(exc=exc)
                     raise
-                self._chunks.append(chunk)
+                self._parts.add(chunk)
                 yield chunk
             self._finish()
 
@@ -201,7 +206,7 @@ def _tee_class(base: type, sync: bool) -> type:
                 except Exception as exc:
                     self._finish(exc=exc)
                     raise
-                self._chunks.append(chunk)
+                self._parts.add(chunk)
                 yield chunk
             self._finish()
 
@@ -243,9 +248,20 @@ class ReplayingTransport:
         if event.response_blob is None:
             raise failure
         meta, body = unpack(self._rec.blobs.get(event.response_blob))
+        parts = list(iter_chunks(event.chunks, self._rec.blobs)) if event.chunks else [body]
+        overrun = None
+        if event.terminated_early:
+            # the recording holds only what the original consumer read; ending the stream there would be a lie
+            def overrun() -> None:
+                _matcher(self._rec).miss(
+                    "unmatched_request", event.call_id, identity,
+                    f"the recorded consumer stopped reading this stream after {len(parts)} chunk(s) "
+                    f"({len(body)} bytes); this replay read further, past what was recorded",
+                )
         # a stream, not preloaded content: raw reads work, and a recorded mid-body failure is re-raised mid-body
         base = package.SyncByteStream if sync else package.AsyncByteStream
-        return package.Response(meta["status"], headers=meta["headers"], stream=_recorded_body_class(base, sync)(body, failure))
+        stream = _recorded_body_class(base, sync)(parts, failure, overrun)
+        return package.Response(meta["status"], headers=meta["headers"], stream=stream)
 
     def __enter__(self):
         return self
@@ -287,7 +303,7 @@ class _Matcher:
             event = self._by_id.get(identity)
             if event is not None and event.seq in consumed:
                 # never fall back again: that would hand this call yet another call's response
-                self._miss(
+                self.miss(
                     "unmatched_request", event.call_id, identity,
                     f"the recording of {identity} was already served to {self._served_to[event.seq]} by request-hash "
                     "fallback; the agent added or reordered a call before this one",
@@ -296,14 +312,14 @@ class _Matcher:
                 if event.request_hash != observed_hash:
                     recorded = unpack(self._rec.blobs.get(event.request_blob))
                     observed = ({"method": request.method, "url": url}, request.content)
-                    self._miss("request_changed", event.call_id, identity, diff_requests(recorded, observed))
+                    self.miss("request_changed", event.call_id, identity, diff_requests(recorded, observed))
                 return self._consume(event, identity)
             queue = self._by_hash.get(observed_hash, collections.deque())
             while queue and queue[0].seq in consumed:
                 queue.popleft()
             if queue:
                 return self._consume(queue.popleft(), identity)
-            self._miss(
+            self.miss(
                 "unmatched_request", None, identity,
                 f"no recorded request matches {request.method} {url} (call_id {identity}); the agent made a call the recording does not have",
             )
@@ -313,7 +329,7 @@ class _Matcher:
         self._served_to[event.seq] = identity
         return event
 
-    def _miss(self, kind: str, recorded: str | None, observed: str, detail: str) -> None:
+    def miss(self, kind: str, recorded: str | None, observed: str, detail: str) -> None:
         divergence = Divergence(kind=kind, call_site=call_site(), recorded=recorded, observed=observed, detail=detail)
         self._rec.divergences.append(divergence)
         self._rec.halted = divergence
@@ -325,25 +341,29 @@ def _recorded_body_class(base: type, sync: bool) -> type:
     """A replayed body in the client's own httpx package: the recorded bytes, then any recorded failure."""
 
     class RecordedBody(base):
-        def __init__(self, body: bytes, failure: Exception | None) -> None:
-            self._body, self._failure = body, failure
+        def __init__(self, parts: list[bytes], failure: Exception | None, overrun: Any) -> None:
+            self._parts, self._failure, self._overrun = parts, failure, overrun
+
+        def _after_last_part(self) -> None:
+            if self._failure is not None:
+                raise self._failure
+            if self._overrun is not None:
+                self._overrun()
 
     if sync:
 
         def __iter__(self):
-            if self._body:
-                yield self._body
-            if self._failure is not None:
-                raise self._failure
+            yield from (part for part in self._parts if part)
+            self._after_last_part()
 
         RecordedBody.__iter__ = __iter__
     else:
 
         async def __aiter__(self):
-            if self._body:
-                yield self._body
-            if self._failure is not None:
-                raise self._failure
+            for part in self._parts:
+                if part:
+                    yield part
+            self._after_last_part()
 
         RecordedBody.__aiter__ = __aiter__
     return RecordedBody
