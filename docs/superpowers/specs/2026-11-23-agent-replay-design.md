@@ -286,7 +286,7 @@ request_hash        for validation
 request_blob        content-addressed ref
 response_blob       content-addressed ref (null on exception)
 error               type, message, status, provider headers (null on ok)
-chunks              ordered [(delta_us, blob_ref)], null if not streamed
+chunks              ordered [(delta_us, size)], null if not streamed; the body is stored once, in response_blob
 terminated_early    stream abandoned before completion
 started_at          virtual clock
 ended_at            virtual clock

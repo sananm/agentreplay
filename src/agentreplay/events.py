@@ -20,8 +20,8 @@ class ErrorInfo:
 
 @dataclass(frozen=True)
 class Chunk:
-    delta_us: int  # gap since the previous chunk
-    blob: str
+    delta_us: int  # gap since the previous chunk (the first: since the response headers)
+    size: int  # bytes; the body itself is stored once, in the response blob
 
 
 @dataclass(frozen=True)
