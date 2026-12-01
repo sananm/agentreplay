@@ -18,7 +18,7 @@ def event_fixture(**overrides) -> Event:
         request_blob="b" * 64,
         response_blob="c" * 64,
         error=None,
-        chunks=(Chunk(delta_us=0, blob="d" * 64), Chunk(delta_us=1500, blob="e" * 64)),
+        chunks=(Chunk(delta_us=0, size=11), Chunk(delta_us=1500, size=13)),
         terminated_early=False,
         started_at=1700000000.25,
         ended_at=1700000001.5,

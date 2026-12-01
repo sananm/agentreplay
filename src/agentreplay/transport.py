@@ -14,9 +14,9 @@ from typing import Any
 
 from agentreplay.context import Recorder, active, beneath
 from agentreplay.divergence import Divergence, ReplayMiss, diff_requests
-from agentreplay.events import ErrorInfo, Event
+from agentreplay.events import Chunk, ErrorInfo, Event
 from agentreplay.identity import call_id, call_site, request_hash
-from agentreplay.streaming import ChunkRecorder, iter_chunks
+from agentreplay.streaming import ChunkRecorder, iter_chunks, replay_stream
 
 _real_time = time.time  # boundary timestamps read the real clock, never a patched one
 
@@ -144,7 +144,7 @@ class _Call:
                 request_blob=request_blob,
                 response_blob=response_blob,
                 error=error,
-                chunks=parts.chunks(rec.blobs, cut_short=early and exc is None),
+                chunks=parts.chunks(cut_short=early and exc is None),
                 terminated_early=early and exc is None,
                 started_at=self._started,
                 ended_at=_real_time(),
@@ -248,19 +248,19 @@ class ReplayingTransport:
         if event.response_blob is None:
             raise failure
         meta, body = unpack(self._rec.blobs.get(event.response_blob))
-        parts = list(iter_chunks(event.chunks, self._rec.blobs)) if event.chunks else [body]
+        chunks = event.chunks if event.chunks is not None else (Chunk(delta_us=0, size=len(body)),)
         overrun = None
         if event.terminated_early:
             # the recording holds only what the original consumer read; ending the stream there would be a lie
             def overrun() -> None:
                 _matcher(self._rec).miss(
                     "unmatched_request", event.call_id, identity,
-                    f"the recorded consumer stopped reading this stream after {len(parts)} chunk(s) "
+                    f"the recorded consumer stopped reading this stream after {len(chunks)} chunk(s) "
                     f"({len(body)} bytes); this replay read further, past what was recorded",
                 )
         # a stream, not preloaded content: raw reads work, and a recorded mid-body failure is re-raised mid-body
         base = package.SyncByteStream if sync else package.AsyncByteStream
-        stream = _recorded_body_class(base, sync)(parts, failure, overrun)
+        stream = _recorded_body_class(base, sync)(body, chunks, failure, overrun)
         return package.Response(meta["status"], headers=meta["headers"], stream=stream)
 
     def __enter__(self):
@@ -341,8 +341,8 @@ def _recorded_body_class(base: type, sync: bool) -> type:
     """A replayed body in the client's own httpx package: the recorded bytes, then any recorded failure."""
 
     class RecordedBody(base):
-        def __init__(self, parts: list[bytes], failure: Exception | None, overrun: Any) -> None:
-            self._parts, self._failure, self._overrun = parts, failure, overrun
+        def __init__(self, body: bytes, chunks: tuple[Chunk, ...], failure: Exception | None, overrun: Any) -> None:
+            self._body, self._chunks, self._failure, self._overrun = body, chunks, failure, overrun
 
         def _after_last_part(self) -> None:
             if self._failure is not None:
@@ -353,14 +353,15 @@ def _recorded_body_class(base: type, sync: bool) -> type:
     if sync:
 
         def __iter__(self):
-            yield from (part for part in self._parts if part)
+            # through the shared streaming helpers, so replay timing options reach every client
+            yield from (part for part in iter_chunks(self._body, self._chunks) if part)
             self._after_last_part()
 
         RecordedBody.__iter__ = __iter__
     else:
 
         async def __aiter__(self):
-            for part in self._parts:
+            async for part in replay_stream(self._body, self._chunks):
                 if part:
                     yield part
             self._after_last_part()
