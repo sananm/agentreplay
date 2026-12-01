@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import importlib
 import importlib.metadata
 import json
@@ -18,9 +19,9 @@ _real_time = time.time  # boundary timestamps read the real clock, never a patch
 LLM_HOSTS = frozenset({"api.openai.com", "api.anthropic.com", "generativelanguage.googleapis.com"})
 # Journals are committed and shared: only these request headers are ever persisted.
 _KEEP_REQUEST_HEADERS = frozenset({"content-type", "accept", "openai-beta", "anthropic-version", "anthropic-beta"})
-_SECRET_PARAMS = frozenset({"key", "api_key", "apikey", "token", "access_token", "sig"})
-# set-cookie is a credential; the other three describe the wire form of a body we store decoded
-_DROP_RESPONSE_HEADERS = frozenset({"set-cookie", "content-encoding", "content-length", "transfer-encoding"})
+# A query param whose name contains any of these is a credential (X-Amz-Signature, client_secret, api-key, ...).
+_SECRET_FRAGMENTS = ("key", "token", "secret", "sig", "password", "credential", "auth")
+_DROP_RESPONSE_HEADERS = frozenset({"set-cookie"})
 
 
 class UnsupportedLibraryVersion(Exception):
@@ -38,7 +39,7 @@ def unpack(blob: bytes) -> tuple[dict, bytes]:
 
 
 class RecordingTransport:
-    """Wraps a real transport, records every attempt, and returns the response unchanged."""
+    """Wraps a real transport and records every attempt; the response body reaches the client live."""
 
     def __init__(self, inner: Any, recorder: Recorder) -> None:
         self._inner = inner
@@ -46,68 +47,25 @@ class RecordingTransport:
 
     def handle_request(self, request: Any) -> Any:
         request.read()
-        arrival, started, identity = self._rec.tick(), _real_time(), call_id(self._rec.site_counts)
+        call = _Call(self._rec, request)
         try:
             with beneath():
                 response = self._inner.handle_request(request)
-                body = response.read()
         except Exception as exc:
-            self._record(request, arrival, started, identity, exc=exc)
+            call.finish(exc=exc)
             raise
-        return self._record(request, arrival, started, identity, response=response, body=body)
+        return call.teed(response, sync=True)
 
     async def handle_async_request(self, request: Any) -> Any:
         await request.aread()
-        arrival, started, identity = self._rec.tick(), _real_time(), call_id(self._rec.site_counts)
+        call = _Call(self._rec, request)
         try:
             with beneath():
                 response = await self._inner.handle_async_request(request)
-                body = await response.aread()
         except Exception as exc:
-            self._record(request, arrival, started, identity, exc=exc)
+            call.finish(exc=exc)
             raise
-        return self._record(request, arrival, started, identity, response=response, body=body)
-
-    def _record(self, request, arrival, started, identity, response=None, body=b"", exc=None):
-        url = _redacted_url(request.url)
-        kept = [(k.lower(), v) for k, v in request.headers.multi_items() if k.lower() in _KEEP_REQUEST_HEADERS]
-        request_blob = self._rec.blobs.put(pack({"method": request.method, "url": url, "headers": kept}, request.content))
-        response_blob, error = None, None
-        if exc is not None:
-            error = ErrorInfo(type=type(exc).__name__, message=str(exc), status=None, headers={})
-        else:
-            headers = [(k.lower(), v) for k, v in response.headers.multi_items() if k.lower() not in _DROP_RESPONSE_HEADERS]
-            # error responses keep their body too: SDKs build their exception from it
-            response_blob = self._rec.blobs.put(pack({"status": response.status_code, "headers": headers}, body))
-            if response.status_code >= 400:
-                error = ErrorInfo(
-                    type="HTTPStatusError", message=response.reason_phrase, status=response.status_code, headers=dict(headers)
-                )
-        self._rec.journal.append(
-            Event(
-                seq=self._rec.next_seq(),
-                arrival_index=arrival,
-                completion_index=self._rec.tick(),
-                call_id=identity,
-                kind="LLM" if request.url.host in LLM_HOSTS else "TOOL",
-                outcome="ok" if error is None else "exception",
-                request_hash=request_hash(request.method, url, request.content),
-                request_blob=request_blob,
-                response_blob=response_blob,
-                error=error,
-                chunks=None,  # shortcut: streamed bodies are buffered whole; per-chunk capture comes with streaming support
-                terminated_early=False,
-                started_at=started,
-                ended_at=_real_time(),
-                task_id=_task_name(),
-                parent_task_id=None,  # asyncio does not record a task's parent; needs a task factory
-                provenance="transport",
-            )
-        )
-        if response is None:
-            return None
-        # the client gets exactly what replay will serve: the decoded body under the stored headers
-        return type(response)(response.status_code, headers=headers, content=body, extensions=response.extensions)
+        return call.teed(response, sync=False)
 
     # A client given this transport directly opens and closes it like any other.
     def __enter__(self):
@@ -131,8 +89,132 @@ class RecordingTransport:
         await self._inner.aclose()
 
 
+class _Call:
+    """One request attempt; its event is written once, when the body ends, fails or is closed early."""
+
+    def __init__(self, recorder: Recorder, request: Any) -> None:
+        self._rec, self._request, self._done = recorder, request, False
+        self._arrival, self._started = recorder.tick(), _real_time()
+        self._identity = call_id(recorder.site_counts)
+
+    def teed(self, response: Any, sync: bool) -> Any:
+        # Never buffer: an SSE or long-poll body may never end, so the client reads it live while we copy it.
+        package = importlib.import_module(type(response).__module__.split(".")[0])
+        base = package.SyncByteStream if sync else package.AsyncByteStream
+        stream = _tee_class(base, sync)(response.stream, lambda body, exc, early: self.finish(response, body, exc, early))
+        return type(response)(response.status_code, headers=response.headers, stream=stream, extensions=response.extensions)
+
+    def finish(self, response: Any = None, body: bytes = b"", exc: BaseException | None = None, early: bool = False) -> None:
+        if self._done:
+            return
+        self._done = True
+        rec, request = self._rec, self._request
+        url = _redacted_url(request.url)
+        kept = [(k.lower(), v) for k, v in request.headers.multi_items() if k.lower() in _KEEP_REQUEST_HEADERS]
+        request_blob = rec.blobs.put(pack({"method": request.method, "url": url, "headers": kept}, request.content))
+        response_blob, error = None, None
+        if response is not None:
+            headers = [(k.lower(), v) for k, v in response.headers.multi_items() if k.lower() not in _DROP_RESPONSE_HEADERS]
+            # error responses keep their body too: SDKs build their exception from it
+            response_blob = rec.blobs.put(pack({"status": response.status_code, "headers": headers}, body))
+        if exc is not None:
+            status = response.status_code if response is not None else None
+            error = ErrorInfo(type=type(exc).__name__, message=str(exc), status=status, headers={})
+        elif response.status_code >= 400:
+            error = ErrorInfo(
+                type="HTTPStatusError", message=response.reason_phrase, status=response.status_code, headers=dict(headers)
+            )
+        rec.journal.append(
+            Event(
+                seq=rec.next_seq(),
+                arrival_index=self._arrival,
+                completion_index=rec.tick(),
+                call_id=self._identity,
+                kind="LLM" if request.url.host in LLM_HOSTS else "TOOL",
+                outcome="ok" if error is None else "exception",
+                request_hash=request_hash(request.method, url, request.content),
+                request_blob=request_blob,
+                response_blob=response_blob,
+                error=error,
+                chunks=None,  # shortcut: the body is stored whole; chunk boundaries and timings come with streaming support
+                terminated_early=early and exc is None,
+                started_at=self._started,
+                ended_at=_real_time(),
+                task_id=_task_name(),
+                parent_task_id=None,  # asyncio does not record a task's parent; needs a task factory
+                provenance="transport",
+            )
+        )
+
+
+@functools.cache
+def _tee_class(base: type, sync: bool) -> type:
+    """A byte stream of the response's own httpx package that passes chunks through and keeps a copy."""
+
+    class Tee(base):
+        def __init__(self, inner: Any, done: Any) -> None:
+            self._inner, self._done, self._chunks, self._finished = inner, done, [], False
+
+        def _finish(self, exc: BaseException | None = None, early: bool = False) -> None:
+            if not self._finished:
+                self._finished = True
+                self._done(b"".join(self._chunks), exc, early)
+
+    if sync:
+
+        def __iter__(self):
+            chunks = iter(self._inner)
+            while True:
+                try:
+                    with beneath():
+                        chunk = next(chunks)
+                except StopIteration:
+                    break
+                except Exception as exc:
+                    self._finish(exc=exc)
+                    raise
+                self._chunks.append(chunk)
+                yield chunk
+            self._finish()
+
+        def close(self):
+            try:
+                if hasattr(self._inner, "close"):
+                    self._inner.close()
+            finally:
+                self._finish(early=True)  # no-op if the body already ended
+
+        Tee.__iter__, Tee.close = __iter__, close
+    else:
+
+        async def __aiter__(self):
+            chunks = self._inner.__aiter__()
+            while True:
+                try:
+                    with beneath():
+                        chunk = await chunks.__anext__()
+                except StopAsyncIteration:
+                    break
+                except Exception as exc:
+                    self._finish(exc=exc)
+                    raise
+                self._chunks.append(chunk)
+                yield chunk
+            self._finish()
+
+        async def aclose(self):
+            try:
+                if hasattr(self._inner, "aclose"):
+                    await self._inner.aclose()
+            finally:
+                self._finish(early=True)
+
+        Tee.__aiter__, Tee.aclose = __aiter__, aclose
+    return Tee
+
+
 def _redacted_url(url: Any) -> str:
-    for name in {k for k in url.params.keys() if k.lower() in _SECRET_PARAMS}:
+    for name in {k for k in url.params.keys() if any(f in k.lower() for f in _SECRET_FRAGMENTS)}:
         url = url.copy_set_param(name, "REDACTED")
     if url.userinfo:
         url = url.copy_with(userinfo=b"")

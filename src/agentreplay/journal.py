@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 from agentreplay.events import Chunk, ErrorInfo, Event
@@ -27,6 +28,7 @@ class Journal:
     def __init__(self, db: sqlite3.Connection, version: int) -> None:
         self._db = db
         self.version = version
+        self._lock = threading.Lock()  # sync clients in worker threads append to the same journal
 
     @classmethod
     def create(cls, path: Path) -> Journal:
@@ -70,19 +72,21 @@ class Journal:
         self.close()
 
     def append(self, event: Event) -> None:
-        self._db.execute(
-            "INSERT INTO events (seq, data) VALUES (?, ?)",
-            (event.seq, json.dumps(dataclasses.asdict(event))),
-        )
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO events (seq, data) VALUES (?, ?)",
+                (event.seq, json.dumps(dataclasses.asdict(event))),
+            )
 
     def events(self) -> list[Event]:
-        rows = self._db.execute("SELECT data FROM events ORDER BY seq").fetchall()
+        with self._lock:
+            rows = self._db.execute("SELECT data FROM events ORDER BY seq").fetchall()
         return [_decode(json.loads(data)) for (data,) in rows]
 
 
 def _connect(path: Path) -> sqlite3.Connection:
     # autocommit: every append is durable on its own, so a crashed run stays replayable up to the crash
-    return sqlite3.connect(path, isolation_level=None)
+    return sqlite3.connect(path, isolation_level=None, check_same_thread=False)
 
 
 def _decode(d: dict) -> Event:

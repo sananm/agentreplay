@@ -1,5 +1,7 @@
 import asyncio
 import gzip
+import http.server
+import threading
 import json
 
 import httpx
@@ -200,4 +202,129 @@ async def test_compressed_response_reaches_the_client_decoded_exactly_once(rec):
         r = await c.get(OPENAI_URL)
     assert r.json() == {"answer": 42}
     meta, body = unpack(rec.blobs.get(rec.journal.events()[0].response_blob))
-    assert (json.loads(body), "content-encoding" in dict(meta["headers"])) == ({"answer": 42}, False)
+    # stored exactly as sent, with its encoding header, so replay serves the same bytes the client decoded
+    assert (body, dict(meta["headers"])["content-encoding"]) == (payload, "gzip")
+
+
+class _OpenEventStream(httpx.AsyncByteStream):
+    """An SSE body that sends one event, then stays open until told to close."""
+
+    def __init__(self, release: asyncio.Event):
+        self._release = release
+
+    async def __aiter__(self):
+        yield b"data: first\n\n"
+        await self._release.wait()
+
+
+@pytest.mark.asyncio
+async def test_long_lived_stream_is_delivered_live_while_recording(rec):  # MCP / SSE tools
+    release = asyncio.Event()
+
+    def sse(request):
+        return httpx.Response(200, headers={"content-type": "text/event-stream"}, stream=_OpenEventStream(release))
+
+    async def first_line():
+        async with httpx.AsyncClient(transport=RecordingTransport(httpx.MockTransport(sse), rec)) as c:
+            async with c.stream("GET", "https://tools.example/sse") as r:
+                async for line in r.aiter_lines():
+                    release.set()
+                    return line
+
+    assert await asyncio.wait_for(first_line(), timeout=2) == "data: first"
+
+
+@pytest.mark.asyncio
+async def test_stream_closed_early_is_recorded_as_terminated_early_with_the_partial_body(rec):
+    class TwoChunks(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            yield b"first|"
+            yield b"second"
+
+    async with httpx.AsyncClient(
+        transport=RecordingTransport(httpx.MockTransport(lambda r: httpx.Response(200, stream=TwoChunks())), rec)
+    ) as c:
+        async with c.stream("GET", OPENAI_URL) as r:
+            async for chunk in r.aiter_raw():
+                break
+    e = rec.journal.events()[0]
+    assert (e.terminated_early, unpack(rec.blobs.get(e.response_blob))[1]) == (True, b"first|")
+
+
+@pytest.mark.asyncio
+async def test_overlapping_requests_interleave_on_the_shared_counter(rec):  # Review Focus
+    async def delayed(request):
+        await asyncio.sleep(0.05 if request.url.path == "/slow" else 0.01)
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=RecordingTransport(httpx.MockTransport(delayed), rec)) as c:
+        await asyncio.gather(c.get("https://tools.example/slow"), c.get("https://tools.example/fast"))
+    by_path = {unpack(rec.blobs.get(e.request_blob))[0]["url"].rsplit("/", 1)[1]: e for e in rec.journal.events()}
+    assert (by_path["slow"].arrival_index, by_path["slow"].completion_index) == (0, 3)
+    assert (by_path["fast"].arrival_index, by_path["fast"].completion_index) == (1, 2)
+
+
+@pytest.mark.asyncio
+async def test_request_hash_is_computed_after_redaction(rec):
+    # lets CI replay with a different API key than the one used while recording
+    async with httpx.AsyncClient(transport=RecordingTransport(httpx.MockTransport(ok_json), rec)) as c:
+        await c.post(f"{OPENAI_URL}?key={SECRET}", content=b"{}")
+    assert rec.journal.events()[0].request_hash == request_hash("POST", f"{OPENAI_URL}?key=REDACTED", b"{}")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "param",
+    ["X-Amz-Signature", "X-Amz-Credential", "X-Amz-Security-Token", "client_secret", "password",
+     "refresh_token", "signature", "access_key", "api-key", "Authorization"],
+)
+async def test_credential_like_query_params_are_redacted_by_name_fragment(param, rec, tmp_path):
+    async with httpx.AsyncClient(transport=RecordingTransport(httpx.MockTransport(ok_json), rec)) as c:
+        await c.get("https://tools.example/files", params={param: SECRET})
+    rec.close()
+    assert not any(SECRET.encode() in f.read_bytes() for f in tmp_path.rglob("*") if f.is_file())
+
+
+@pytest.mark.asyncio
+async def test_sync_client_in_a_worker_thread_is_recorded(installed, rec):
+    # LangGraph runs sync nodes in executors that copy the context, so the recorder is active there
+    def fetch():
+        with httpx2.Client(transport=httpx2.MockTransport(lambda r: httpx2.Response(200))) as c:
+            return c.get(OPENAI_URL).status_code
+
+    with use(rec):
+        assert await asyncio.to_thread(fetch) == 200
+    assert [e.kind for e in rec.journal.events()] == ["LLM"]
+
+
+@pytest.fixture
+def local_server():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # keep-alive, so connection reuse is exercised
+
+        def do_GET(self):
+            body = self.path.encode()
+            self.send_response(200)
+            self.send_header("content-length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+@pytest.mark.asyncio
+async def test_real_network_requests_are_recorded_and_connections_reused(installed, rec, local_server):
+    with use(rec):
+        with httpx2.Client() as sync_client:
+            assert [sync_client.get(f"{local_server}/s{i}").text for i in range(3)] == ["/s0", "/s1", "/s2"]
+        async with httpx2.AsyncClient() as async_client:
+            assert (await async_client.get(f"{local_server}/a0")).text == "/a0"
+    bodies = [unpack(rec.blobs.get(e.response_blob))[1] for e in rec.journal.events()]
+    assert bodies == [b"/s0", b"/s1", b"/s2", b"/a0"]
