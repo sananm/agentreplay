@@ -61,7 +61,8 @@ def _reader() -> str:
     return f"{frame.f_globals.get('__name__', '?')}:{frame.f_code.co_qualname}"
 
 
-def _read(name: str, real: Any) -> Any:
+def recorded_read(name: str, real: Any, kind: str = "TIME", encode: Any = None, decode: Any = None) -> Any:
+    """Record (or serve, on replay) one nondeterministic read: a clock read here, an entropy read in entropy.py."""
     recorder = active()
     if recorder is None or is_beneath():
         return real()
@@ -70,48 +71,58 @@ def _read(name: str, real: Any) -> Any:
         return real()
     if recorder.mode == "record":
         value = real()
-        _journal_read(recorder, name, value, reader)
+        journal_value(recorder, kind, {"fn": name, "value": encode(value) if encode else value, "reader": reader})
         return value
-    return _serve(recorder, name, reader)
+    served = _serve(recorder, kind, name, reader)
+    return decode(served) if decode else served
 
 
-def _journal_read(recorder: Recorder, name: str, value: Any, reader: str) -> None:
+def journal_value(recorder: Recorder, kind: str, payload: dict) -> None:
     arrival, identity = recorder.tick(), call_id(recorder.site_counts)
     now = _real_time()
     event = Event(
         seq=recorder.next_seq(), arrival_index=arrival, completion_index=recorder.tick(), call_id=identity,
-        kind="TIME", outcome="ok", request_hash=request_hash("TIME", name, b""), request_blob=None,
+        kind=kind, outcome="ok", request_hash=request_hash(kind, payload["fn"], b""), request_blob=None,
         response_blob=None, error=None, chunks=None, terminated_early=False, started_at=now, ended_at=now,
-        task_id=current_task_name(), parent_task_id=None, provenance="transport",
-        value=json.dumps({"fn": name, "value": value, "reader": reader}),
+        task_id=current_task_name(), parent_task_id=None, provenance="transport", value=json.dumps(payload),
     )
     recorder.journal.append(event, durable=False)  # batched: committed with the next call, or on close
 
 
-class _Reads:
-    """The recorded clock reads of one replay, served strictly in order."""
+# Events of a read kind that are not reads served in order (written once at install by entropy.py).
+NOT_SERVED = ("random.seed", "hole")
 
-    def __init__(self, recorder: Recorder) -> None:
-        self.queue = collections.deque(e for e in recorder.journal.events() if e.kind == "TIME")
+
+class _Reads:
+    """The recorded reads of one kind in one replay, served strictly in order."""
+
+    def __init__(self, recorder: Recorder, kind: str) -> None:
+        self.queue = collections.deque(
+            e for e in recorder.journal.events() if e.kind == kind and json.loads(e.value)["fn"] not in NOT_SERVED
+        )
         self.lock = threading.Lock()
 
 
 _reads_lock = threading.Lock()
 
 
-def _serve(recorder: Recorder, name: str, reader: str) -> Any:
+def _serve(recorder: Recorder, kind: str, name: str, reader: str) -> Any:
     if recorder.halted is not None:
         raise ReplayMiss(recorder.halted)
+    what = "the clock" if kind == "TIME" else "entropy"
     identity = call_id(recorder.site_counts)
     with _reads_lock:
-        reads = getattr(recorder, "_clock_reads", None)
+        by_kind = getattr(recorder, "_reads", None)
+        if by_kind is None:
+            by_kind = recorder._reads = {}
+        reads = by_kind.get(kind)
         if reads is None:
-            reads = recorder._clock_reads = _Reads(recorder)
+            reads = by_kind[kind] = _Reads(recorder, kind)
     with reads.lock:
         if not reads.queue:
             recorder.diverge(
                 "unmatched_request", None, identity,
-                f"{reader} read the clock ({name}) at {identity}, but the recording has no more clock reads",
+                f"{reader} read {what} ({name}) at {identity}, but the recording has no more {kind} reads",
             )
         event = reads.queue[0]
         recorded = json.loads(event.value)
@@ -119,7 +130,7 @@ def _serve(recorder: Recorder, name: str, reader: str) -> Any:
             # serving it anyway would shift every later reading onto the wrong caller
             recorder.diverge(
                 "request_changed", event.call_id, identity,
-                f"clock reads changed order: the recording has {recorded['fn']} read by {recorded.get('reader')} "
+                f"reads of {what} changed order: the recording has {recorded['fn']} read by {recorded.get('reader')} "
                 f"at {event.call_id}; this replay reads {name} by {reader} at {identity}",
             )
         reads.queue.popleft()
@@ -133,27 +144,27 @@ def _is_replaying() -> bool:
 
 
 def _time() -> float:
-    return _read("time.time", _real_time)
+    return recorded_read("time.time", _real_time)
 
 
 def _monotonic() -> float:
-    return _read("time.monotonic", _real_monotonic)
+    return recorded_read("time.monotonic", _real_monotonic)
 
 
 def _time_ns() -> int:
-    return _read("time.time_ns", _real_time_ns)
+    return recorded_read("time.time_ns", _real_time_ns)
 
 
 def _monotonic_ns() -> int:
-    return _read("time.monotonic_ns", _real_monotonic_ns)
+    return recorded_read("time.monotonic_ns", _real_monotonic_ns)
 
 
 def _perf_counter() -> float:
-    return _read("time.perf_counter", _real_perf_counter)
+    return recorded_read("time.perf_counter", _real_perf_counter)
 
 
 def _perf_counter_ns() -> int:
-    return _read("time.perf_counter_ns", _real_perf_counter_ns)
+    return recorded_read("time.perf_counter_ns", _real_perf_counter_ns)
 
 
 # The no-argument forms read the current time; route them through the recorded time.time.

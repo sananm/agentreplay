@@ -32,6 +32,7 @@ class Recorder:
         # Strict policy: after the first miss every later call re-raises it, so SDK retries add no divergences.
         self.halted: Divergence | None = None
         self.faithful_timing = False  # replay streamed chunks with their recorded gaps
+        self.holes: list = []  # entropy.Hole: nondeterminism this recording could not capture
         self.site_counts: dict = {}  # per-run call_id occurrence counters
         self._ticks = itertools.count()  # one counter for arrivals and completions, so overlap is decidable
         self._seq = itertools.count()
