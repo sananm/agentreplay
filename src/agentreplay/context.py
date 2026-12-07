@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import itertools
+import random
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -32,6 +33,7 @@ class Recorder:
         # Strict policy: after the first miss every later call re-raises it, so SDK retries add no divergences.
         self.halted: Divergence | None = None
         self.faithful_timing = False  # replay streamed chunks with their recorded gaps
+        self.holes: list = []  # entropy.Hole: nondeterminism this recording could not capture
         self.site_counts: dict = {}  # per-run call_id occurrence counters
         self._ticks = itertools.count()  # one counter for arrivals and completions, so overlap is decidable
         self._seq = itertools.count()
@@ -100,8 +102,14 @@ def is_beneath() -> bool:
 @contextmanager
 def beneath() -> Iterator[None]:
     """Marks a boundary's inner work: clock and entropy calls made here are not journaled."""
+    outermost = not _beneath.get()
+    # The global RNG is seeded, not served: a draw in a boundary's inner work (a tool body's jitter) runs only
+    # while recording and would shift every later draw, so the boundary leaves the RNG as it found it.
+    state = random.getstate() if outermost else None
     token = _beneath.set(True)
     try:
         yield
     finally:
         _beneath.reset(token)
+        if outermost:
+            random.setstate(state)
