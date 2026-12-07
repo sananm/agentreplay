@@ -6,8 +6,11 @@ the global RNG is seeded from the journal, and OS entropy (os.urandom, random._u
 SystemRandom) is recorded and served read by read. What cannot be captured is recorded as a Hole, and replaying
 a recording with holes warns, naming them.
 
-Undetectable: C extensions with their own RNG (e.g. NumPy's default_rng()), and early-bound os.urandom outside
-the random module.
+Not captured, and not detectable:
+- RNGs outside Python's random/os: uuid_utils (the Rust uuid7 behind langchain_core run ids and LangSmith run
+  ids), NumPy's default_rng(), and other C extensions.
+- random.Random() instances created before install (e.g. tempfile's cached name generator).
+- os.urandom bound early (`from os import urandom`) outside the random module.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import uuid
 import warnings
 from dataclasses import dataclass
 from typing import Any
@@ -61,7 +65,7 @@ def _hole(source: str) -> None:
     hole = Hole(source, call_site())
     recorder.holes.append(hole)
     if recorder.mode == "record":
-        journal_value(recorder, "RAND", {"fn": "hole", "source": source, "call_site": hole.call_site})
+        journal_value(recorder, "RAND", {"fn": "hole", "source": source, "call_site": hole.call_site}, "hole")
     else:
         warnings.warn(_incomplete([hole]), IncompleteRecording, stacklevel=3)
 
@@ -78,8 +82,18 @@ _saved_state: list[Any] = []  # the user's global RNG state, restored on uninsta
 def install_entropy(recorder: Recorder | None) -> None:
     """Capture randomness for whichever recorder is active, and seed the global RNG for this one."""
     if not _installed:
-        for owner, name, value in ((os, "urandom", _urandom), (random, "_urandom", _random_urandom),
-                                   (random.Random, "seed", _seed)):
+        patches = [
+            (os, "urandom", _urandom),
+            (random, "_urandom", _random_urandom),
+            (random.Random, "seed", _seed),
+            # the module-level random.seed is the global instance's method, bound before the class patch
+            (random, "seed", lambda a=None, version=2: _seed(random._inst, a, version)),
+            # uuid1 from C libuuid escapes capture; the Python fallback uses time_ns (clock) and getrandbits (seeded)
+            (uuid, "_generate_time_safe", None),
+            # uuid1 bumps any timestamp not newer than the last one it issued in this process
+            (uuid, "_last_timestamp", uuid._last_timestamp),
+        ]
+        for owner, name, value in patches:
             _installed.append((owner, name, getattr(owner, name)))
             setattr(owner, name, value)
     if recorder is None:
@@ -88,7 +102,7 @@ def install_entropy(recorder: Recorder | None) -> None:
         _saved_state.append(random.getstate())
     if recorder.mode == "record":
         seed = int.from_bytes(_real_urandom(16), "big")
-        journal_value(recorder, "RAND", {"fn": "random.seed", "value": seed, "reader": "install"})
+        journal_value(recorder, "RAND", {"fn": "random.seed", "value": seed, "reader": "install"}, "install")
         random.seed(seed)
         return
     holes = []

@@ -51,10 +51,18 @@ class ConcurrentJournalRefused(Exception):
     pass
 
 
-def _reader() -> str:
-    """module:function of the code that asked for the time (the first frame outside agentreplay)."""
+# For entropy the first caller is always the stdlib wrapper (uuid.uuid4, SystemRandom); name who called that.
+_READER_SKIP = {"TIME": ("agentreplay",), "RAND": ("agentreplay", "uuid", "random", "secrets")}
+
+
+def _in(module: str, packages: tuple[str, ...]) -> bool:
+    return any(module == p or module.startswith(p + ".") for p in packages)
+
+
+def _reader(skip: tuple[str, ...] = ("agentreplay",)) -> str:
+    """module:function of the code that asked for the value (the first frame outside `skip`)."""
     frame = sys._getframe(2)
-    while frame is not None and frame.f_globals.get("__name__", "").startswith("agentreplay"):
+    while frame is not None and _in(frame.f_globals.get("__name__", ""), skip):
         frame = frame.f_back
     if frame is None:
         return "?"
@@ -64,9 +72,9 @@ def _reader() -> str:
 def recorded_read(name: str, real: Any, kind: str = "TIME", encode: Any = None, decode: Any = None) -> Any:
     """Record (or serve, on replay) one nondeterministic read: a clock read here, an entropy read in entropy.py."""
     recorder = active()
-    if recorder is None or is_beneath():
+    if recorder is None or is_beneath() or _importing():
         return real()
-    reader = _reader()
+    reader = _reader(_READER_SKIP[kind])
     if reader.startswith(_UNRECORDED_READERS):
         return real()
     if recorder.mode == "record":
@@ -77,8 +85,22 @@ def recorded_read(name: str, real: Any, kind: str = "TIME", encode: Any = None, 
     return decode(served) if decode else served
 
 
-def journal_value(recorder: Recorder, kind: str, payload: dict) -> None:
-    arrival, identity = recorder.tick(), call_id(recorder.site_counts)
+def _importing() -> bool:
+    """A read made while a module is being imported happens only in a process that had not imported it yet
+    (lazy imports), so recording it would make replay depend on what ran earlier in the process."""
+    frame = sys._getframe(2)
+    while frame is not None:
+        if frame.f_code.co_filename.startswith("<frozen importlib._bootstrap"):
+            return True
+        frame = frame.f_back
+    return False
+
+
+def journal_value(recorder: Recorder, kind: str, payload: dict, identity: str | None = None) -> None:
+    """identity: pass one for events replay does not serve in order (seed, holes), so they never use up an
+    occurrence number at a call site that replay's own reads will count."""
+    arrival = recorder.tick()
+    identity = call_id(recorder.site_counts) if identity is None else identity
     now = _real_time()
     event = Event(
         seq=recorder.next_seq(), arrival_index=arrival, completion_index=recorder.tick(), call_id=identity,

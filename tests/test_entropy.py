@@ -1,6 +1,8 @@
 import os
 import random
 import secrets
+import sys
+import types
 import uuid
 import warnings
 from random import randint as early_randint
@@ -10,6 +12,7 @@ from uuid import uuid4 as early_uuid4  # import-time binding, as libraries do
 import httpx2
 import pytest
 
+from agentreplay.clock import install_clock, uninstall_clock
 from agentreplay.context import Recorder, use
 from agentreplay.divergence import ReplayMiss
 from agentreplay.entropy import IncompleteRecording, install_entropy, uninstall_entropy
@@ -153,3 +156,90 @@ def _events(journal):
 
     with Journal.open(journal) as j:
         return j.events()
+
+
+# --- review findings ---------------------------------------------------------------------------------
+
+
+def test_a_hole_and_a_later_read_on_the_same_line_replay(patched, journal):
+    # the hole (and the install-time seed) must not use up occurrence numbers that replay will not use
+    recorded, _ = run_recorded(journal, lambda: (random.Random().random() and 0, os.urandom(4)))
+    with pytest.warns(IncompleteRecording):
+        replayed, report, _ = run_replayed(journal, lambda: (random.Random().random() and 0, os.urandom(4)))
+    assert (replayed, report.divergences, report.unconsumed) == (recorded, [], [])
+
+
+def test_reads_made_while_a_module_is_imported_are_not_recorded(patched, journal, tmp_path, monkeypatch):
+    # a lazily imported module drawing at import (opentelemetry's create_key -> uuid4) happens only in a cold process
+    (tmp_path / "lazy_import_probe.py").write_text("import os, time\nTOKEN = os.urandom(8)\nSTAMP = time.time()\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "lazy_import_probe", raising=False)
+
+    def agent():
+        import lazy_import_probe  # noqa: F401  (cold while recording, warm while replaying)
+
+        return os.urandom(4)
+
+    install_clock(None)
+    try:
+        recorded, _ = run_recorded(journal, agent)
+        replayed, report, _ = run_replayed(journal, agent)
+    finally:
+        uninstall_clock()
+    assert (replayed, report.divergences, report.unconsumed) == (recorded, [], [])
+
+
+def test_global_random_draws_beneath_a_boundary_do_not_shift_later_draws(patched, journal):
+    def agent():
+        def handler(request):
+            random.random()  # e.g. a tool body's retry jitter, which runs only while recording
+            return httpx2.Response(200)
+
+        with httpx2.Client(transport=httpx2.MockTransport(handler)) as c:
+            c.get(URL)
+        return random.random()
+
+    recorded, _ = run_recorded(journal, agent)
+    replayed, report, _ = run_replayed(journal, agent)
+    assert (replayed, report.divergences) == (recorded, [])
+
+
+def test_entropy_drawn_by_observability_code_is_not_recorded(patched, journal):
+    tracer = types.ModuleType("opentelemetry.agentreplay_probe")
+    exec("import uuid\ndef span_id():\n    return uuid.uuid4()\n", tracer.__dict__)
+
+    def agent(tracing):
+        if tracing:
+            tracer.span_id()  # tracing on while recording, off in CI
+        return os.urandom(4)
+
+    recorded, _ = run_recorded(journal, lambda: agent(True))
+    replayed, report, _ = run_replayed(journal, lambda: agent(False))
+    assert (replayed, report.divergences, report.unconsumed) == (recorded, [], [])
+
+
+def test_an_entropy_mismatch_names_the_library_not_uuid(patched, journal):
+    def library_one():
+        return uuid.uuid4()
+
+    def library_two():
+        return uuid.uuid4()
+
+    run_recorded(journal, lambda: library_one())
+    with pytest.raises(ReplayMiss, match="library_one"):
+        run_replayed(journal, lambda: library_two())
+
+
+def test_user_reseeding_from_the_os_is_flagged_as_a_hole(patched, journal):
+    _, rec = run_recorded(journal, lambda: (random.seed(), random.random()))
+    assert [h.source for h in rec.holes] == ["random.Random(seed=None)"]
+
+
+def test_uuid1_replays_identically(patched, journal):
+    install_clock(None)
+    try:
+        recorded, _ = run_recorded(journal, lambda: uuid.uuid1())
+        replayed, report, _ = run_replayed(journal, lambda: uuid.uuid1())
+    finally:
+        uninstall_clock()
+    assert (replayed, report.divergences) == (recorded, [])
