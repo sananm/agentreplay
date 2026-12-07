@@ -44,3 +44,4 @@ class Event:
     parent_task_id: str | None
     provenance: Provenance
     value: str | None = None  # JSON value of a TIME/RAND read, stored inline so reads create no blob files
+    rng_state: str | None = None  # fingerprint of the seeded global RNG when a call started (drift check)

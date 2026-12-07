@@ -243,3 +243,40 @@ def test_uuid1_replays_identically(patched, journal):
     finally:
         uninstall_clock()
     assert (replayed, report.divergences) == (recorded, [])
+
+
+# --- RNG drift guard ---------------------------------------------------------------------------------
+
+
+def _drift_agent(extra_draw):
+    def agent():
+        if extra_draw:
+            random.random()  # e.g. OpenTelemetry span ids from the global RNG, only while tracing is on
+        with httpx2.Client(transport=httpx2.MockTransport(lambda r: httpx2.Response(200, text="ok"))) as c:
+            return c.get(URL).text
+
+    return agent
+
+
+def test_drawing_the_global_rng_a_different_number_of_times_is_a_named_divergence(patched, journal):
+    run_recorded(journal, _drift_agent(extra_draw=True))
+    with pytest.raises(ReplayMiss, match="random") as exc:
+        run_replayed(journal, _drift_agent(extra_draw=False))
+    assert exc.value.divergence.kind == "rng_drift"
+
+
+def test_the_same_draws_replay_without_drift(patched, journal):
+    run_recorded(journal, _drift_agent(extra_draw=True))
+    result, report, _ = run_replayed(journal, _drift_agent(extra_draw=True))
+    assert (result, report.divergences) == ("ok", [])
+
+
+def test_no_drift_check_when_the_replay_did_not_seed_the_rng(patched, journal):
+    run_recorded(journal, _drift_agent(extra_draw=False))
+    rec = Recorder.replay_from(journal)  # replay without entropy capture: the RNG is not the recorded one
+    try:
+        with use(rec):
+            assert _drift_agent(extra_draw=True)() == "ok"
+        assert rec.report().divergences == []
+    finally:
+        rec.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import itertools
 import random
 from collections.abc import Iterator
@@ -34,6 +35,7 @@ class Recorder:
         self.halted: Divergence | None = None
         self.faithful_timing = False  # replay streamed chunks with their recorded gaps
         self.holes: list = []  # entropy.Hole: nondeterminism this recording could not capture
+        self.rng_seeded = False  # the global RNG was seeded from this journal (entropy capture installed)
         self.site_counts: dict = {}  # per-run call_id occurrence counters
         self._ticks = itertools.count()  # one counter for arrivals and completions, so overlap is decidable
         self._seq = itertools.count()
@@ -72,6 +74,11 @@ class Recorder:
 def _blob_dir(journal_path: Path) -> Path:
     # blobs sit beside the journal, so the pair can be committed and shared together
     return journal_path.with_name(journal_path.name + ".blobs")
+
+
+def rng_fingerprint() -> str:
+    """A short hash of the global RNG state: equal on record and replay only if both drew it equally often."""
+    return hashlib.sha256(repr(random.getstate()).encode()).hexdigest()[:16]
 
 
 def current_task_name() -> str | None:

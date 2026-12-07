@@ -16,7 +16,7 @@ _MAX_DIFF_LINES = 20
 
 @dataclass(frozen=True)
 class Divergence:
-    kind: Literal["unmatched_request", "request_changed"]
+    kind: Literal["unmatched_request", "request_changed", "rng_drift"]
     call_site: str  # file:line of the user code that made the call
     recorded: str | None  # call_id of the recorded call it was matched to, if any
     observed: str  # call_id of the call made on replay
