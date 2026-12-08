@@ -12,7 +12,9 @@ import threading
 import time
 from typing import Any
 
-from agentreplay.context import Recorder, active, beneath, current_task_name, rng_fingerprint
+from agentreplay.context import (
+    Recorder, active, beneath, current_task_name, is_beneath, parent_task_name, rng_fingerprint,
+)
 from agentreplay.divergence import ReplayMiss, diff_requests
 from agentreplay.events import Chunk, ErrorInfo, Event
 from agentreplay.identity import call_id, request_hash
@@ -150,7 +152,7 @@ class _Call:
                 started_at=self._started,
                 ended_at=_real_time(),
                 task_id=current_task_name(),
-                parent_task_id=None,  # asyncio does not record a task's parent; needs a task factory
+                parent_task_id=parent_task_name(),
                 provenance="transport",
                 rng_state=self._rng,
             )
@@ -240,18 +242,12 @@ class ReplayingTransport:
         return self._serve(request, sync=False)
 
     def _serve(self, request: Any, sync: bool) -> Any:
-        if self._rec.halted is not None:
-            raise ReplayMiss(self._rec.halted)
         url = _redacted_url(request.url)
         identity = call_id(self._rec.site_counts)
-        event = _matcher(self._rec).take(identity, request, url)
-        if self._rec.rng_seeded and event.rng_state is not None and event.rng_state != rng_fingerprint():
-            self._rec.diverge(
-                "rng_drift", event.call_id, identity,
-                "the global random number generator was drawn a different number of times before this call than "
-                "while recording (code that draws random numbers in only one of the runs, e.g. tracing that is on "
-                "in one run only); every later random value would differ",
-            )
+        observed = ({"method": request.method, "url": url}, request.content)
+        event = matcher(self._rec, "transport").take(
+            identity, request_hash(request.method, url, request.content), observed, f"{request.method} {url}"
+        )
         package = importlib.import_module(type(request).__module__.split(".")[0])
         failure = None
         if event.error is not None and event.error.type != "HTTPStatusError":
@@ -264,7 +260,7 @@ class ReplayingTransport:
         if event.terminated_early:
             # the recording holds only what the original consumer read; ending the stream there would be a lie
             def overrun() -> None:
-                _matcher(self._rec).miss(
+                self._rec.diverge(
                     "unmatched_request", event.call_id, identity,
                     f"the recorded consumer stopped reading this stream after {len(chunks)} chunk(s) "
                     f"({len(body)} bytes); this replay read further, past what was recorded",
@@ -295,11 +291,14 @@ class ReplayingTransport:
 
 class _Matcher:
     """call_id first (survives a moved or reordered call site within a function); request_hash validates it;
-    FIFO by hash for calls with no structural match. A changed body, timestamps included, is request_changed."""
+    FIFO by hash for calls with no structural match. A changed body, timestamps included, is request_changed.
+    One per provenance: transport events are HTTP attempts, wrap events are SDK method calls."""
 
-    def __init__(self, recorder: Recorder) -> None:
+    def __init__(self, recorder: Recorder, provenance: str) -> None:
         self._rec = recorder
-        events = [e for e in recorder.journal.events() if e.provenance == "transport"]
+        events = [
+            e for e in recorder.journal.events() if e.provenance == provenance and e.kind not in ("TIME", "RAND")
+        ]
         self._by_id = {e.call_id: e for e in events}
         self._by_hash: dict[str, collections.deque] = collections.defaultdict(collections.deque)
         for e in events:
@@ -307,8 +306,10 @@ class _Matcher:
         self._served_to: dict[int, str] = {}  # seq -> call_id it was served to
         self._lock = threading.Lock()  # sync clients may replay from worker threads
 
-    def take(self, identity: str, request: Any, url: str) -> Event:
-        observed_hash = request_hash(request.method, url, request.content)
+    def take(self, identity: str, observed_hash: str, observed: tuple[dict, bytes], description: str) -> Event:
+        """observed: the request as (meta, body), in the request blob's layout, for a field-level diff."""
+        if self._rec.halted is not None:
+            raise ReplayMiss(self._rec.halted)
         with self._lock:
             consumed = self._rec.consumed
             event = self._by_id.get(identity)
@@ -322,7 +323,6 @@ class _Matcher:
             if event is not None:
                 if event.request_hash != observed_hash:
                     recorded = unpack(self._rec.blobs.get(event.request_blob))
-                    observed = ({"method": request.method, "url": url}, request.content)
                     self.miss("request_changed", event.call_id, identity, diff_requests(recorded, observed))
                 return self._consume(event, identity)
             queue = self._by_hash.get(observed_hash, collections.deque())
@@ -332,12 +332,20 @@ class _Matcher:
                 return self._consume(queue.popleft(), identity)
             self.miss(
                 "unmatched_request", None, identity,
-                f"no recorded request matches {request.method} {url} (call_id {identity}); the agent made a call the recording does not have",
+                f"no recorded request matches {description} (call_id {identity}); the agent made a call the "
+                "recording does not have",
             )
 
     def _consume(self, event: Event, identity: str) -> Event:
         self._rec.consumed.add(event.seq)
         self._served_to[event.seq] = identity
+        if self._rec.rng_seeded and event.rng_state is not None and event.rng_state != rng_fingerprint():
+            self.miss(
+                "rng_drift", event.call_id, identity,
+                "the global random number generator was drawn a different number of times before this call than "
+                "while recording (code that draws random numbers in only one of the runs, e.g. tracing that is on "
+                "in one run only); every later random value would differ",
+            )
         return event
 
     def miss(self, kind: str, recorded: str | None, observed: str, detail: str) -> None:
@@ -384,12 +392,12 @@ def _recorded_body_class(base: type, sync: bool) -> type:
 _matcher_lock = threading.Lock()
 
 
-def _matcher(recorder: Recorder) -> _Matcher:
+def matcher(recorder: Recorder, provenance: str) -> _Matcher:
     with _matcher_lock:
-        matcher = getattr(recorder, "_http_matcher", None)
-        if matcher is None:
-            matcher = recorder._http_matcher = _Matcher(recorder)
-        return matcher
+        matchers = recorder.__dict__.setdefault("_matchers", {})
+        if provenance not in matchers:
+            matchers[provenance] = _Matcher(recorder, provenance)
+        return matchers[provenance]
 
 
 def _recorded_exception(package: Any, error: ErrorInfo, request: Any) -> Exception:
@@ -449,7 +457,7 @@ def _wrap(original):
     def _transport_for_url(self, url):
         transport = original(self, url)
         recorder = active()
-        if recorder is None:
+        if recorder is None or is_beneath():  # a wrapped call's own HTTP is its inner work, not an event
             return transport
         if recorder.mode == "replay":
             return ReplayingTransport(recorder)  # the real transport is never used on replay
