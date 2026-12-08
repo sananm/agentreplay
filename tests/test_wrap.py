@@ -1,5 +1,6 @@
 import enum
 import gc
+import json
 import sys
 import types
 
@@ -214,3 +215,138 @@ async def test_a_result_type_whose_module_is_not_loaded_is_refused_not_imported(
     with pytest.raises(UntrustedResultType, match="transient_models"), replay(path):
         get_order()
     assert "transient_models" not in sys.modules
+
+
+CHAT = {"id": "c1", "object": "chat.completion", "created": 0, "model": "m",
+        "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}]}
+
+
+def openai_client(handler=lambda r: httpx2.Response(200, json=CHAT)):
+    network = httpx2.MockTransport(handler)
+    return openai.AsyncOpenAI(api_key="k", max_retries=0, http_client=httpx2.AsyncClient(transport=network))
+
+
+async def two_turns(client):
+    messages = [{"role": "user", "content": "q"}]
+    first = await client.chat.completions.create(model="m", messages=messages)
+    messages.append(first.choices[0].message.to_dict())  # replayed fields must be the recorded ones exactly
+    await client.chat.completions.create(model="m", messages=messages)
+    return first
+
+
+@pytest.mark.asyncio
+async def test_replayed_models_keep_which_fields_were_set(tmp_path):
+    path = tmp_path / "run.journal"
+    with record(path) as rec:
+        recorded = await two_turns(rec.wrap(openai_client()))
+    with pytest.warns(RetryFidelityUnavailable), replay(path) as rec:
+        replayed = await two_turns(rec.wrap(openai_client()))
+    assert replayed.model_dump(exclude_unset=True) == recorded.model_dump(exclude_unset=True)
+
+
+@pytest.mark.asyncio
+async def test_paginators_are_left_to_the_transport(tmp_path):
+    page = {"object": "list", "data": [{"id": "m1", "object": "model", "created": 0, "owned_by": "o"}]}
+
+    async def models(client):
+        listed = [m.id async for m in client.models.list()]
+        return listed, (await client.models.list()).data[0].id
+
+    path = tmp_path / "run.journal"
+    with record(path) as rec:
+        recorded = await models(rec.wrap(openai_client(lambda r: httpx2.Response(200, json=page))))
+    with replay(path) as rec:
+        assert await models(rec.wrap(openai_client())) == recorded == (["m1"], "m1")
+    assert rec.report().unconsumed == []
+
+
+@pytest.mark.asyncio
+async def test_a_recorded_sdk_status_error_is_reraised_as_its_own_type(tmp_path):
+    def limited(request):
+        return httpx2.Response(429, json={"error": {"message": "slow down", "type": "rate_limit"}})
+
+    async def guarded(client):
+        try:
+            await client.chat.completions.create(model="m", messages=[])
+        except openai.RateLimitError as exc:
+            return "fallback", exc.status_code
+
+    path = tmp_path / "run.journal"
+    with record(path) as rec:
+        recorded = await guarded(rec.wrap(openai_client(limited)))
+    with pytest.warns(RetryFidelityUnavailable), replay(path) as rec:
+        assert await guarded(rec.wrap(openai_client())) == recorded == ("fallback", 429)
+
+
+@agentreplay.tool
+def inner(x):
+    return x + 1
+
+
+@agentreplay.tool
+def outer(x):
+    return inner(x) * 2  # a tool calling a tool: the inner one is the outer one's work
+
+
+def test_a_boundary_inside_a_boundary_is_its_inner_work(tmp_path):
+    path = tmp_path / "run.journal"
+    with record(path):
+        assert outer(1) == 4
+    with Journal.open(path) as journal:
+        assert [e.call_id.split(":")[1].split("+")[0] for e in journal.events() if e.kind == "TOOL"] == [
+            "test_a_boundary_inside_a_boundary_is_its_inner_work"
+        ]
+    with replay(path):
+        assert outer(1) == 4
+
+
+@pytest.mark.parametrize(
+    "qualified",
+    ["openai:chat.completions.X", "openai.pagination:AsyncPage[Model]", "builtins:eval", "openai:missing"],
+)
+def test_decoding_only_looks_names_up_never_runs_code(qualified, monkeypatch):
+    import openai as module
+
+    monkeypatch.setattr(module, "_client", None)
+    with pytest.raises(UntrustedResultType):
+        agentreplay.wrap._decode({"model": qualified, "data": {}})
+    assert module._client is None  # openai's module __getattr__ would have built a default client
+
+
+def test_a_result_type_replay_could_not_find_fails_at_record_time(tmp_path):
+    @agentreplay.tool
+    def generic():
+        return openai.pagination.AsyncPage[openai.types.Model](data=[], object="list")
+
+    with pytest.raises(UnserializableResult, match="AsyncPage"), record(tmp_path / "run.journal"):
+        generic()
+
+
+def test_set_arguments_are_keyed_independently_of_hash_order(tmp_path):
+    @agentreplay.tool
+    def tags(names, by_key):
+        return len(names)
+
+    path = tmp_path / "run.journal"
+    with record(path):
+        tags({"b", "a", "c"}, {1: "x", "k": "y"})  # mixed key types must not break the call
+    with Journal.open(path) as journal:
+        [event] = [e for e in journal.events() if e.kind == "TOOL"]
+    body = (path.parent / "run.journal.blobs" / event.request_blob).read_bytes().partition(b"\n")[2]
+    assert json.loads(body)["args"][0] == ["'a'", "'b'", "'c'"]
+
+
+def drawn_then_total(extra_draws):
+    import random
+
+    for _ in range(extra_draws):
+        random.random()
+    return total([1.0])
+
+
+def test_wrapped_calls_are_checked_for_rng_drift(tmp_path):
+    path = tmp_path / "run.journal"
+    with record(path):
+        drawn_then_total(0)
+    with pytest.raises(ReplayMiss, match="rng_drift"), replay(path):
+        drawn_then_total(1)

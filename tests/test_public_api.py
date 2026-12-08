@@ -191,3 +191,24 @@ async def test_user_packages_count_as_user_code_for_call_identity(tmp_path, monk
             [event] = [e for e in journal.events() if e.kind == "LLM"]
         expected = "myagent:run" if packages else f"{__name__}:test_user_packages"
         assert event.call_id.startswith(expected), (name, event.call_id)
+
+
+def test_user_packages_given_as_one_string_is_refused(tmp_path):
+    with pytest.raises(TypeError, match="list of package names"):
+        with record(tmp_path / "run.journal", user_packages="myagent"):
+            pass
+
+
+@pytest.mark.asyncio
+async def test_a_context_passed_to_create_task_is_the_one_the_task_runs_in(tmp_path):
+    import contextvars
+
+    var = contextvars.ContextVar("var", default=None)
+
+    async def sets():
+        var.set("set by the task")
+
+    with record(tmp_path / "run.journal"):
+        context = contextvars.copy_context()
+        await asyncio.create_task(sets(), context=context)
+    assert context.get(var) == "set by the task"

@@ -5,22 +5,28 @@ Results are stored as JSON, never pickle (journals are committed and shared): JS
 round trip unchanged, or pydantic models as their type name and model_dump(mode="json"). Replay rebuilds a
 model only if its module is already imported, so a journal can never trigger an import.
 
-Not covered: synchronous client methods (they run for real, also on replay), `async with` on a wrapped
-client, and results that are streams.
+A call is a boundary when it returns a coroutine. Other results pass through: synchronous methods and
+awaitable paginators are then recorded by the transport underneath, and pydantic results come back
+unwrapped; any other object (a builder's client, say) comes back wrapped so its own calls are journaled.
+
+Not covered: `async with` on a wrapped client, streamed results, pydantic private attributes (such as
+openai's _request_id), a CancelledError inside a call (no event is written).
 """
 
 from __future__ import annotations
 
-import builtins
 import functools
 import inspect
 import json
 import sys
 import time
+import types
 import warnings
 from typing import Any
 
-from agentreplay.context import Recorder, active, beneath, current_task_name, parent_task_name, rng_fingerprint
+from agentreplay.context import (
+    Recorder, active, beneath, current_task_name, is_beneath, parent_task_name, rng_fingerprint,
+)
 from agentreplay.events import ErrorInfo, Event
 from agentreplay.identity import call_id, request_hash
 from agentreplay.transport import matcher, pack, unpack
@@ -98,13 +104,13 @@ def _method(fn: Any, path: str) -> Any:
     def method(*args: Any, **kwargs: Any) -> Any:
         call = _Call.start("LLM", path, args, kwargs)
         result = fn(*args, **kwargs)  # an `async def` method has not run yet: it starts when awaited
-        if not inspect.isawaitable(result):  # builders such as with_options(): local, not a boundary
-            return result if isinstance(result, _PLAIN) else Proxy(result, path + "()")
+        if not inspect.iscoroutine(result):
+            plain = isinstance(result, _PLAIN) or _is_model(result) or inspect.isawaitable(result)
+            return result if plain else Proxy(result, path + "()")
         if call is None:
             return result
         if call.replaying:
-            if inspect.iscoroutine(result):
-                result.close()
+            result.close()
             return _served(call)
         return _recorded(call, result)
 
@@ -126,7 +132,7 @@ class _Call:
     @classmethod
     def start(cls, kind: str, name: str, args: tuple, kwargs: dict) -> _Call | None:
         recorder = active()
-        if recorder is None:
+        if recorder is None or is_beneath():  # a boundary inside another is that boundary's inner work
             return None
         return cls(recorder, kind, name, args, kwargs)
 
@@ -134,15 +140,10 @@ class _Call:
         self._rec, self._kind, self._name = recorder, kind, name
         self.replaying = recorder.mode == "replay"
         self._identity = call_id(recorder.site_counts)
-        # shortcut: arguments JSON cannot hold are keyed by repr, so one holding an id() reads as changed on replay
-        self._body = json.dumps({"args": args, "kwargs": kwargs}, sort_keys=True, default=_argument).encode()
+        self._body = _request_body(args, kwargs)
         self._hash = request_hash(name, "", self._body)
-        if not self.replaying:
-            self._arrival, self._started = recorder.tick(), _real_time()
-            self._rng = rng_fingerprint() if recorder.rng_seeded else None
-            self._beneath = beneath()
 
-    def serve(self) -> Any:
+    def serve(self) -> Any:  # at await time, where recording took its RNG fingerprint
         observed = ({"method": self._name, "url": ""}, self._body)
         event = matcher(self._rec, "wrap").take(self._identity, self._hash, observed, f"{self._name}(...)")
         if event.error is not None:
@@ -151,6 +152,9 @@ class _Call:
 
     # Recording: the call's own work (HTTP, clock, randomness) runs beneath the boundary, unjournaled.
     def __enter__(self) -> _Call:
+        self._arrival, self._started = self._rec.tick(), _real_time()
+        self._rng = rng_fingerprint() if self._rec.rng_seeded else None
+        self._beneath = beneath()
         self._beneath.__enter__()
         return self
 
@@ -183,9 +187,20 @@ class _Call:
         )
 
 
+def _request_body(args: tuple, kwargs: dict) -> bytes:
+    request = {"args": args, "kwargs": kwargs}
+    try:
+        return json.dumps(request, sort_keys=True, default=_argument).encode()
+    except TypeError:  # mixed key types cannot be sorted; insertion order is still the code's own
+        return json.dumps(request, default=_argument).encode()
+
+
 def _argument(value: Any) -> Any:
     if _is_model(value):
         return value.model_dump(mode="json")
+    if isinstance(value, (set, frozenset)):
+        return sorted(map(repr, value))  # iteration order depends on PYTHONHASHSEED
+    # shortcut: other objects are keyed by repr, so one holding an id() reads as changed on replay
     return repr(value)
 
 
@@ -196,7 +211,13 @@ def _is_model(value: Any) -> bool:
 def _encode(value: Any, name: str) -> dict:
     if _is_model(value):
         cls = type(value)
-        return {"model": f"{cls.__module__}:{cls.__qualname__}", "data": value.model_dump(mode="json")}
+        qualified = f"{cls.__module__}:{cls.__qualname__}"
+        if _lookup(qualified) is not cls:  # e.g. a parametrized generic, AsyncPage[Model]
+            raise UnserializableResult(
+                f"{name} returned a {cls.__qualname__}, which replay could not find by name in {cls.__module__}"
+            )
+        # only the fields that were set, so a replayed model dumps (and is sent back) exactly as recorded
+        return {"model": qualified, "data": value.model_dump(mode="json", exclude_unset=True)}
     try:
         survives = json.loads(json.dumps(value)) == value and _same_types(value, json.loads(json.dumps(value)))
     except (TypeError, ValueError):
@@ -226,30 +247,48 @@ def _decode(stored: dict) -> Any:
     return _loaded_class(stored["model"], "result").model_validate(stored["data"])
 
 
-def _loaded_class(qualified: str, what: str) -> Any:
+def _lookup(qualified: str) -> Any:
+    """The object a journal names, found only in already-imported modules and only through their own
+    namespaces: never getattr, which can run a module __getattr__, a property or a lazy import."""
     module_name, _, qualname = qualified.partition(":")
-    module = sys.modules.get(module_name)
-    if module is None:  # never import what a journal names
+    found = sys.modules.get(module_name)
+    for part in qualname.split("."):
+        if found is None:
+            return None
+        # type(), not isinstance(): a lazy proxy's __class__ property would load it
+        found = vars(found).get(part) if issubclass(type(found), (type, types.ModuleType)) else None
+    return found
+
+
+def _loaded_class(qualified: str, what: str) -> Any:
+    if qualified.partition(":")[0] not in sys.modules:  # never import what a journal names
         raise UntrustedResultType(
             f"the recorded {what} type {qualified} is from a module this process has not imported; import it "
             "before replaying"
         )
-    cls = functools.reduce(getattr, qualname.split("."), module)
-    if not (isinstance(cls, type) and hasattr(cls, "model_validate")):
-        raise UntrustedResultType(f"the recorded {what} type {qualified} is not a pydantic model")
+    cls = _lookup(qualified)
+    if not (issubclass(type(cls), type) and hasattr(cls, "model_validate")):
+        raise UntrustedResultType(f"the recorded {what} type {qualified} is not a pydantic model in that module")
     return cls
 
 
 def _rebuilt_error(error: ErrorInfo) -> BaseException:
-    module_name, _, qualname = error.type.partition(":")
-    module = builtins if module_name == "builtins" else sys.modules.get(module_name)
+    cls = _lookup(error.type)
+    if not (issubclass(type(cls), type) and issubclass(cls, Exception)):
+        return RecordedError(f"{error.type}: {error.message}")
     try:
-        cls = functools.reduce(getattr, qualname.split("."), module)
-        if isinstance(cls, type) and issubclass(cls, Exception):
-            return cls(error.message)
-    except (AttributeError, TypeError):
-        pass
-    return RecordedError(f"{error.type}: {error.message}")
+        return cls(error.message)
+    except TypeError:
+        # SDK errors take a response and body: rebuild without __init__, so `except RateLimitError` still
+        # catches it; only the message and status survive the journal
+        exc = cls.__new__(cls)
+        exc.args = (error.message,)
+        for attribute, value in (("message", error.message), ("status_code", error.status)):
+            try:
+                setattr(exc, attribute, value)
+            except AttributeError:
+                pass
+        return exc
 
 
 def warn_if_retries_opaque(recorder: Recorder) -> None:

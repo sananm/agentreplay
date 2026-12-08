@@ -22,6 +22,8 @@ _user_packages: frozenset[str] = frozenset()
 def set_user_packages(names) -> None:
     """Installed (non-editable) packages whose code is the user's agent, so it keys call identity."""
     global _user_packages
+    if isinstance(names, str):
+        raise TypeError(f"user_packages takes a list of package names, not the string {names!r}")
     _user_packages = frozenset(names)
     _is_library.cache_clear()
 

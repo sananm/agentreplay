@@ -124,8 +124,15 @@ def install_task_parents() -> None:
 
     @functools.wraps(real)
     def create_task(self: Any, coro: Any, *args: Any, context: contextvars.Context | None = None, **kwargs: Any):
-        context = (context or contextvars.copy_context()).copy()  # never mutate the caller's context
-        context.run(_parent_task.set, current_task_name())
+        # a given context is the one the task runs in (only our private variable changes in it)
+        parent = current_task_name()
+        if context is None:
+            context = contextvars.copy_context()
+        try:
+            context.run(_parent_task.set, parent)
+        except RuntimeError:  # the context is entered right now (the caller's own): the task gets a copy
+            context = context.copy()
+            context.run(_parent_task.set, parent)
         return real(self, coro, *args, context=context, **kwargs)
 
     _task_patch["create_task"] = real
