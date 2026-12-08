@@ -20,7 +20,7 @@ import threading
 import time
 from typing import Any
 
-from agentreplay.context import Recorder, active, current_task_name, is_beneath
+from agentreplay.context import Recorder, active, current_task_name, is_beneath, parent_task_name
 from agentreplay.divergence import ReplayMiss
 from agentreplay.events import Event
 from agentreplay.identity import call_id, request_hash
@@ -106,7 +106,8 @@ def journal_value(recorder: Recorder, kind: str, payload: dict, identity: str | 
         seq=recorder.next_seq(), arrival_index=arrival, completion_index=recorder.tick(), call_id=identity,
         kind=kind, outcome="ok", request_hash=request_hash(kind, payload["fn"], b""), request_blob=None,
         response_blob=None, error=None, chunks=None, terminated_early=False, started_at=now, ended_at=now,
-        task_id=current_task_name(), parent_task_id=None, provenance="transport", value=json.dumps(payload),
+        task_id=current_task_name(), parent_task_id=parent_task_name(), provenance="transport",
+        value=json.dumps(payload),
     )
     recorder.journal.append(event, durable=False)  # batched: committed with the next call, or on close
 

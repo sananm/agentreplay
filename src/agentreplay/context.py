@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import hashlib
 import itertools
 import random
@@ -10,7 +12,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal, TypeVar
 
 from agentreplay.blobs import BlobStore
 from agentreplay.divergence import Divergence, ReplayMiss, ReplayReport
@@ -21,6 +23,8 @@ Mode = Literal["record", "replay"]
 
 _active: ContextVar[Recorder | None] = ContextVar("agentreplay_active", default=None)
 _beneath: ContextVar[bool] = ContextVar("agentreplay_beneath", default=False)
+_parent_task: ContextVar[str | None] = ContextVar("agentreplay_parent_task", default=None)
+T = TypeVar("T")
 
 
 class Recorder:
@@ -37,6 +41,9 @@ class Recorder:
         self.holes: list = []  # entropy.Hole: nondeterminism this recording could not capture
         self.rng_seeded = False  # the global RNG was seeded from this journal (entropy capture installed)
         self.site_counts: dict = {}  # per-run call_id occurrence counters
+        self.allowed_egress: list[str] = []  # allow_hosts entries contacted, filled in when replay() ends
+        self.closed = False
+        self._final_report: ReplayReport | None = None
         self._ticks = itertools.count()  # one counter for arrivals and completions, so overlap is decidable
         self._seq = itertools.count()
 
@@ -64,11 +71,25 @@ class Recorder:
         raise ReplayMiss(divergence)
 
     def report(self) -> ReplayReport:
+        if self._final_report is not None:
+            return self._final_report
         unconsumed = [e for e in self.journal.events() if e.seq not in self.consumed]
-        return ReplayReport(self.path, list(self.divergences), unconsumed)
+        return ReplayReport(self.path, list(self.divergences), unconsumed, list(self.allowed_egress))
 
     def close(self) -> None:
+        if self.closed:
+            return
+        if self.mode == "replay":
+            self._final_report = self.report()  # the journal closes; the report stays readable
+        self.closed = True
         self.journal.close()
+
+    def wrap(self, client: T) -> T:
+        """A proxy whose awaited methods are journaled (spec §5.3). Like every boundary it resolves the
+        active recorder at call time, so it may outlive this one."""
+        from agentreplay.wrap import Proxy
+
+        return Proxy(client, type(client).__name__)
 
 
 def _blob_dir(journal_path: Path) -> Path:
@@ -89,8 +110,40 @@ def current_task_name() -> str | None:
     return task.get_name() if task is not None else None
 
 
+def parent_task_name() -> str | None:
+    """The name of the task that created the current one (set by install_task_parents)."""
+    return _parent_task.get() if current_task_name() is not None else None
+
+
+def install_task_parents() -> None:
+    """Every task created on any event loop carries its creator's name in its context. A task factory would
+    do this per loop, but record() may be entered before the loop exists (around asyncio.run)."""
+    if "create_task" in _task_patch:
+        return
+    real = asyncio.BaseEventLoop.create_task
+
+    @functools.wraps(real)
+    def create_task(self: Any, coro: Any, *args: Any, context: contextvars.Context | None = None, **kwargs: Any):
+        context = (context or contextvars.copy_context()).copy()  # never mutate the caller's context
+        context.run(_parent_task.set, current_task_name())
+        return real(self, coro, *args, context=context, **kwargs)
+
+    _task_patch["create_task"] = real
+    asyncio.BaseEventLoop.create_task = create_task
+
+
+def uninstall_task_parents() -> None:
+    if "create_task" in _task_patch:
+        asyncio.BaseEventLoop.create_task = _task_patch.pop("create_task")
+
+
+_task_patch: dict[str, Any] = {}
+
+
 def active() -> Recorder | None:
-    return _active.get()
+    recorder = _active.get()
+    # a task outliving its session still holds the recorder in its context: pass through, never crash
+    return None if recorder is None or recorder.closed else recorder
 
 
 @contextmanager

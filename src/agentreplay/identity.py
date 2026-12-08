@@ -16,6 +16,14 @@ _LIBRARY_DIRS = tuple(
     {os.path.realpath(sysconfig.get_paths()[k]) + os.sep for k in ("stdlib", "platstdlib", "scripts")}
 )
 _NO_USER_FRAME = ("<library>", "", 0)
+_user_packages: frozenset[str] = frozenset()
+
+
+def set_user_packages(names) -> None:
+    """Installed (non-editable) packages whose code is the user's agent, so it keys call identity."""
+    global _user_packages
+    _user_packages = frozenset(names)
+    _is_library.cache_clear()
 
 
 @functools.lru_cache(maxsize=4096)
@@ -23,8 +31,10 @@ def _is_library(filename: str) -> bool:
     if filename.startswith("<frozen"):
         return True
     parts = Path(filename).parts
-    if "site-packages" in parts or "dist-packages" in parts:
-        return True
+    for packages_dir in ("site-packages", "dist-packages"):
+        if packages_dir in parts:
+            top = parts[parts.index(packages_dir) + 1 :][:1]
+            return not top or top[0].removesuffix(".py") not in _user_packages
     real = os.path.realpath(filename)
     return real.startswith(_SELF) or real.startswith(_LIBRARY_DIRS)
 

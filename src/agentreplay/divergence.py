@@ -31,9 +31,13 @@ class ReplayMiss(Exception):
 
 def find_replay_miss(exc: BaseException) -> ReplayMiss | None:
     """The ReplayMiss inside an exception an SDK wrapped it in (e.g. anthropic's APIConnectionError)."""
+    return find_cause(exc, ReplayMiss)
+
+
+def find_cause(exc: BaseException | None, types: type | tuple[type, ...]) -> BaseException | None:
     seen: set[int] = set()
     while exc is not None and id(exc) not in seen:
-        if isinstance(exc, ReplayMiss):
+        if isinstance(exc, types):
             return exc
         seen.add(id(exc))
         exc = exc.__cause__ or exc.__context__
@@ -45,6 +49,7 @@ class ReplayReport:
     journal_path: Path | None
     divergences: list[Divergence]
     unconsumed: list[Event]
+    allowed_egress: list[str] = dataclasses.field(default_factory=list)  # allow_hosts contacted (host:port)
 
     def write(self, path: Path) -> None:
         path = Path(path)
@@ -54,6 +59,7 @@ class ReplayReport:
             "journal": str(self.journal_path),
             "divergences": [dataclasses.asdict(d) for d in self.divergences],
             "unconsumed": [dataclasses.asdict(e) for e in self.unconsumed],
+            "allowed_egress": self.allowed_egress,
         }
         path.write_text(json.dumps(report, indent=2))
 
