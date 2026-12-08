@@ -12,7 +12,7 @@ import threading
 import time
 from typing import Any
 
-from agentreplay.context import Recorder, active, beneath, current_task_name
+from agentreplay.context import Recorder, active, beneath, current_task_name, rng_fingerprint
 from agentreplay.divergence import ReplayMiss, diff_requests
 from agentreplay.events import Chunk, ErrorInfo, Event
 from agentreplay.identity import call_id, request_hash
@@ -100,6 +100,7 @@ class _Call:
         self._rec, self._request, self._done = recorder, request, False
         self._arrival, self._started = recorder.tick(), _real_time()
         self._identity = call_id(recorder.site_counts)
+        self._rng = rng_fingerprint() if recorder.rng_seeded else None
 
     def teed(self, response: Any, sync: bool) -> Any:
         # Never buffer: an SSE or long-poll body may never end, so the client reads it live while we copy it.
@@ -151,6 +152,7 @@ class _Call:
                 task_id=current_task_name(),
                 parent_task_id=None,  # asyncio does not record a task's parent; needs a task factory
                 provenance="transport",
+                rng_state=self._rng,
             )
         )
 
@@ -243,6 +245,13 @@ class ReplayingTransport:
         url = _redacted_url(request.url)
         identity = call_id(self._rec.site_counts)
         event = _matcher(self._rec).take(identity, request, url)
+        if self._rec.rng_seeded and event.rng_state is not None and event.rng_state != rng_fingerprint():
+            self._rec.diverge(
+                "rng_drift", event.call_id, identity,
+                "the global random number generator was drawn a different number of times before this call than "
+                "while recording (code that draws random numbers in only one of the runs, e.g. tracing that is on "
+                "in one run only); every later random value would differ",
+            )
         package = importlib.import_module(type(request).__module__.split(".")[0])
         failure = None
         if event.error is not None and event.error.type != "HTTPStatusError":

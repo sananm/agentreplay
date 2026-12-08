@@ -104,6 +104,7 @@ def install_entropy(recorder: Recorder | None) -> None:
         seed = int.from_bytes(_real_urandom(16), "big")
         journal_value(recorder, "RAND", {"fn": "random.seed", "value": seed, "reader": "install"}, "install")
         random.seed(seed)
+        recorder.rng_seeded = True
         return
     holes = []
     for event in recorder.journal.events():
@@ -113,6 +114,7 @@ def install_entropy(recorder: Recorder | None) -> None:
         if payload["fn"] == "random.seed":
             random.seed(payload["value"])
             recorder.consumed.add(event.seq)
+            recorder.rng_seeded = True
         elif payload["fn"] == "hole":
             holes.append(Hole(payload["source"], payload["call_site"]))
             recorder.consumed.add(event.seq)
