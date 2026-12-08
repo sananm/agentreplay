@@ -8,6 +8,7 @@ import functools
 import hashlib
 import itertools
 import random
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -25,6 +26,9 @@ _active: ContextVar[Recorder | None] = ContextVar("agentreplay_active", default=
 _beneath: ContextVar[bool] = ContextVar("agentreplay_beneath", default=False)
 _parent_task: ContextVar[str | None] = ContextVar("agentreplay_parent_task", default=None)
 T = TypeVar("T")
+_rng_lock = threading.Lock()
+_rng_depth = 0  # outermost boundaries in flight, across threads and tasks
+_rng_saved: Any = None
 
 
 class Recorder:
@@ -41,6 +45,7 @@ class Recorder:
         self.holes: list = []  # entropy.Hole: nondeterminism this recording could not capture
         self.rng_seeded = False  # the global RNG was seeded from this journal (entropy capture installed)
         self.site_counts: dict = {}  # per-run call_id occurrence counters
+        self.refused: list[Exception] = []  # results a boundary could not journal or rebuild
         self.allowed_egress: list[str] = []  # allow_hosts entries contacted, filled in when replay() ends
         self.closed = False
         self._final_report: ReplayReport | None = None
@@ -98,8 +103,11 @@ def _blob_dir(journal_path: Path) -> Path:
 
 
 def rng_fingerprint() -> str:
-    """A short hash of the global RNG state: equal on record and replay only if both drew it equally often."""
-    return hashlib.sha256(repr(random.getstate()).encode()).hexdigest()[:16]
+    """A short hash of the global RNG state: equal on record and replay only if both drew it equally often.
+    While boundaries run (in parallel threads or tasks) it is the state they all started from."""
+    with _rng_lock:
+        state = _rng_saved if _rng_depth else random.getstate()
+    return hashlib.sha256(repr(state).encode()).hexdigest()[:16]
 
 
 def current_task_name() -> str | None:
@@ -172,11 +180,21 @@ def beneath() -> Iterator[None]:
     outermost = not _beneath.get()
     # The global RNG is seeded, not served: a draw in a boundary's inner work (a tool body's jitter) runs only
     # while recording and would shift every later draw, so the boundary leaves the RNG as it found it.
-    state = random.getstate() if outermost else None
+    # Boundaries running at once share one saved state, restored when the last one ends: each restoring its own
+    # would leave whatever state the last thread to finish saw.
+    global _rng_depth, _rng_saved
+    if outermost:
+        with _rng_lock:
+            if _rng_depth == 0:
+                _rng_saved = random.getstate()
+            _rng_depth += 1
     token = _beneath.set(True)
     try:
         yield
     finally:
         _beneath.reset(token)
         if outermost:
-            random.setstate(state)
+            with _rng_lock:
+                _rng_depth -= 1
+                if _rng_depth == 0:
+                    random.setstate(_rng_saved)

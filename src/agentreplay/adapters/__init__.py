@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import sys
+import warnings
 
 
 def install_adapters() -> None:
@@ -11,11 +12,13 @@ def install_adapters() -> None:
         return
     try:
         from agentreplay.adapters.langchain_tools import install_tool_adapter
-    except ImportError as exc:  # without the adapter, replay would run every LangChain tool for real
-        raise ImportError(
-            "langchain-core is installed, and recording its tools needs langgraph-checkpoint: install "
-            "agentreplay[langchain]"
-        ) from exc
+    except ImportError:
+        warnings.warn(
+            "langchain-core is installed but langgraph-checkpoint is not, so LangChain tool calls are not journaled "
+            "and run for real on replay; install agentreplay[langchain]",
+            stacklevel=4,
+        )
+        return
     install_tool_adapter()
 
 

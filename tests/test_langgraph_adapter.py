@@ -1,6 +1,7 @@
 import dataclasses
 import json
 import os
+import random
 import sys
 import textwrap
 import time
@@ -10,14 +11,19 @@ import ormsgpack
 import pydantic
 import pytest
 from langchain_core.messages import AIMessage, ToolMessage
-from langchain_core.tools import BaseTool, ToolException, tool
+from typing import Annotated
+
+from langchain_core.tools import BaseTool, InjectedToolCallId, ToolException, tool
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, MessagesState, StateGraph
-from langgraph.prebuilt import ToolNode
-from langgraph.types import Command, Send
+from langgraph.prebuilt import ToolNode, ToolRuntime
+from langgraph.store.memory import InMemoryStore
+from langgraph.types import Command, Send, interrupt
 
 from agentreplay import UntrustedResultType, record, replay
 from agentreplay.adapters.langchain_tools import (
     UnserializableToolResult,
+    _same,
     decode_result,
     install_tool_adapter,
     uninstall_tool_adapter,
@@ -74,6 +80,15 @@ def with_artifact(order_id: str) -> tuple:
     return "txt", {"raw": 1}
 
 
+class Aliased(pydantic.BaseModel):
+    order_id: str = pydantic.Field(alias="orderId")
+
+
+@dataclasses.dataclass(eq=False)
+class Opaque:
+    x: int
+
+
 class Custom(BaseTool):
     name: str = "custom"
     description: str = "a hand-written tool"
@@ -99,12 +114,12 @@ def reset():
     results.clear()
 
 
-def graph(tools):
+def graph(tools, **compile_options):
     builder = StateGraph(MessagesState)
     builder.add_node("tools", ToolNode(tools))
     builder.add_edge(START, "tools")
     builder.add_edge("tools", END)
-    return builder.compile()
+    return builder.compile(**compile_options)
 
 
 def asks(name, **args):
@@ -112,8 +127,8 @@ def asks(name, **args):
 
 
 # record and replay go through the same helpers, so library clock reads are keyed to the same call site
-def run_graph(tools, request):
-    return graph(tools).invoke(request)
+def run_graph(tools, request, **compile_options):
+    return graph(tools, **compile_options).invoke(request)
 
 
 async def arun_graph(tools, request):
@@ -229,8 +244,14 @@ def test_tool_body_clock_and_entropy_are_not_journaled(tmp_path):
         Command(update={"messages": []}, goto="agent"),
         Command(goto=[Send("agent", {"order": "8812"})]),
         Command(goto=[Send("agent", {"order": "8812"}, timeout=5.0)]),
+        Command(update={"messages": []}),  # goto defaults to ()
+        Command(resume=1),
+        float("nan"),
+        Aliased(orderId="8812"),
+        Opaque(x=1),
     ],
-    ids=["json", "str", "pydantic", "command", "send", "send-timeout"],
+    ids=["json", "str", "pydantic", "command", "send", "send-timeout", "command-default-goto", "resume", "nan",
+         "aliased-model", "dataclass-eq-false"],
 )
 def test_rich_tool_results_round_trip(result, tmp_path):
     path = tmp_path / "run.journal"
@@ -240,7 +261,7 @@ def test_rich_tool_results_round_trip(result, tmp_path):
     side_effects.clear()
     with replay(path):
         replayed = invoke(rich, {"key": "k"})
-    assert replayed == result and type(replayed) is type(result) and side_effects == []
+    assert _same(replayed, result) and side_effects == []
 
 
 def test_content_and_artifact_tuple_is_restored_as_a_tuple(tmp_path):
@@ -258,9 +279,10 @@ def test_content_and_artifact_tuple_is_restored_as_a_tuple(tmp_path):
 @pytest.mark.parametrize("result", [object(), {"pair": (1, 2)}], ids=["object", "nested-tuple"])
 def test_unserializable_tool_result_fails_at_record_time_naming_the_tool(result, tmp_path):
     results["k"] = result
-    with record(tmp_path / "run.journal"):
-        with pytest.raises(UnserializableToolResult, match="rich"):
-            invoke(rich, {"key": "k"})
+    with pytest.raises(UnserializableToolResult, match="rich"):
+        with record(tmp_path / "run.journal"):
+            with pytest.raises(UnserializableToolResult, match="rich"):
+                invoke(rich, {"key": "k"})
     assert adapter_events(tmp_path / "run.journal") == []
 
 
@@ -289,8 +311,8 @@ def test_replay_never_imports_a_module_to_decode_a_result(usertypes, tmp_path):
     with record(path):
         invoke(rich, {"key": "k"})
     del sys.modules["usertypes"]
-    with replay(path):
-        with pytest.raises(UntrustedResultType, match="usertypes.Order"):
+    with pytest.raises(UntrustedResultType, match="usertypes.Order"):
+        with replay(path):
             invoke(rich, {"key": "k"})
     assert "usertypes" not in sys.modules  # refused, not imported, not degraded to dict
 
@@ -316,8 +338,11 @@ def ext(code, *payload):
         ext(0, "os", "system", "echo pwned"),  # any callable in a loaded module
         ext(1, "subprocess", "Popen", ["echo", "pwned"]),  # a loaded class that is not a value type
         ext(5, __name__, "missing", {}),  # a name the module does not define
+        ext(5, __name__, "Custom", {}),  # a pydantic model that is a tool, not a value
+        ext(1, "os"),  # malformed: no name or value
+        ext(3, "datetime", "datetime", "2026-01-01"),  # malformed: a method call without the method
     ],
-    ids=["function", "class", "missing"],
+    ids=["function", "class", "missing", "runnable", "malformed", "no-method"],
 )
 def test_decode_only_rebuilds_value_types(payload, monkeypatch):
     ran = []
@@ -348,3 +373,118 @@ def test_uninstall_restores_every_tool_class():
     assert Custom.__dict__["_run"] is not originals[Custom]
     uninstall_tool_adapter()
     assert {cls: dict(cls.__dict__).get("_run") for cls in originals} == originals
+
+
+@tool
+def approve(order_id: str) -> str:
+    """Asks a human first."""
+    side_effects.append(order_id)
+    return f"{order_id} approved: {interrupt({'question': f'refund {order_id}?'})}"
+
+
+def approval_run():
+    app = graph([approve], checkpointer=InMemorySaver())
+    thread = {"configurable": {"thread_id": "t1"}}
+    first = app.invoke(asks("approve", order_id="8812"), thread)
+    return first["__interrupt__"], app.invoke(Command(resume="yes"), thread)["messages"][-1].content
+
+
+def test_interrupt_inside_a_tool_replays(tmp_path):
+    path = tmp_path / "run.journal"
+    with record(path):
+        recorded = approval_run()
+    assert [e.outcome for e in adapter_events(path)] == ["exception", "ok"]
+    side_effects.clear()
+    with replay(path) as rec:
+        replayed = approval_run()
+    assert replayed == recorded and replayed[1] == "8812 approved: yes" and side_effects == []
+    assert rec.report().unconsumed == []
+
+
+@tool
+def update_messages(order_id: str, tool_call_id: Annotated[str, InjectedToolCallId]) -> Command:
+    """Updates the graph state directly."""
+    side_effects.append(order_id)
+    return Command(update={"messages": [ToolMessage(f"updated {order_id}", tool_call_id=tool_call_id)]})
+
+
+@tool
+def with_runtime(order_id: str, runtime: ToolRuntime) -> str:
+    """Reads the injected runtime."""
+    side_effects.append(order_id)
+    return f"{order_id} for {runtime.tool_call_id} with {runtime.store is not None}"
+
+
+@pytest.mark.parametrize(
+    ("tool_", "options"),
+    [(update_messages, {}), (with_runtime, {}), (with_runtime, {"store": "memory"})],
+    ids=["command-update", "runtime", "runtime-with-store"],
+)
+def test_injected_arguments_replay(tool_, options, tmp_path):
+    path = tmp_path / "run.journal"
+    store = {"store": InMemoryStore()} if options else {}  # a new store per run, as a new process would have
+    with record(path):
+        recorded = run_graph([tool_], asks(tool_.name, order_id="8812"), **store)
+    side_effects.clear()
+    store = {"store": InMemoryStore()} if options else {}
+    with replay(path):
+        replayed = run_graph([tool_], asks(tool_.name, order_id="8812"), **store)
+    assert replayed["messages"][-1].content == recorded["messages"][-1].content and side_effects == []
+
+
+def test_a_refusal_that_tool_node_turns_into_a_message_still_fails_the_session(usertypes, tmp_path):
+    path = tmp_path / "run.journal"
+    tolerant = StateGraph(MessagesState)
+    tolerant.add_node("tools", ToolNode([rich], handle_tool_errors=True))
+    tolerant.add_edge(START, "tools")
+    tolerant.add_edge("tools", END)
+    tolerant = tolerant.compile()
+    results["k"] = object()
+    with pytest.raises(UnserializableToolResult, match="rich"):
+        with record(tmp_path / "refused.journal"):
+            assert "Error" in invoke(tolerant, asks("rich", key="k"))["messages"][-1].content
+    results["k"] = usertypes.Order(id="8812")
+    with record(path):
+        invoke(tolerant, asks("rich", key="k"))
+    del sys.modules["usertypes"]
+    with pytest.raises(UntrustedResultType, match="usertypes.Order"):
+        with replay(path):
+            invoke(tolerant, asks("rich", key="k"))
+
+
+@tool
+def slow(order_id: str) -> str:
+    """Takes a while, so parallel calls overlap."""
+    side_effects.append(order_id)
+    time.sleep(random.random() * 0.02)  # draws from the global RNG in parallel threads
+    return f"order {order_id}"
+
+
+@tool
+async def aslow(order_id: str) -> str:
+    """Awaits a while, so parallel calls overlap."""
+    import asyncio
+
+    side_effects.append(order_id)
+    await asyncio.sleep(random.random() * 0.02)
+    return f"order {order_id}"
+
+
+def parallel_request(name):
+    calls = [{"name": name, "args": {"order_id": str(i)}, "id": f"call_{i}"} for i in range(6)]
+    return {"messages": [AIMessage(content="", tool_calls=calls)]}
+
+
+@pytest.mark.parametrize("tool_", [slow, aslow], ids=["threads", "tasks"])
+@pytest.mark.asyncio
+async def test_parallel_tool_calls_replay(tool_, tmp_path):
+    path = tmp_path / "run.journal"
+    with record(path):
+        recorded = await arun_graph([tool_], parallel_request(tool_.name))
+        drawn = random.random()  # the tools' own draws left the global RNG as they found it
+    side_effects.clear()
+    with replay(path) as rec:
+        replayed = await arun_graph([tool_], parallel_request(tool_.name))
+        assert random.random() == drawn
+    assert [m.content for m in replayed["messages"]] == [m.content for m in recorded["messages"]]
+    assert side_effects == [] and rec.report().unconsumed == []

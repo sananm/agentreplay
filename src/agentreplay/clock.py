@@ -283,13 +283,18 @@ def _check_sequential(recorder: Recorder) -> None:
     # A clock/entropy read is an instant. One made in the call's own task while it is in flight (a cookie expiry
     # check, timing a stream's tokens) is sequential; one from another task means two tasks really ran at once.
     calls = sorted((e for e in events if e.kind not in ("TIME", "RAND")), key=lambda e: e.arrival_index)
-    latest = -1
+    # Local tool calls (ToolNode runs a message's tool calls in parallel) may overlap each other: their bodies are
+    # unjournaled and each is matched by tool name and arguments, so serving them needs no schedule.
+    latest = latest_non_tool = -1
     for call in calls:
-        if call.arrival_index < latest:
+        tool = call.provenance == "adapter"
+        if call.arrival_index < (latest_non_tool if tool else latest):
             raise ConcurrentJournalRefused(refusal.format(what=f"{call.call_id} started while an earlier call was in flight"))
         latest = max(latest, call.completion_index)
+        if not tool:
+            latest_non_tool = max(latest_non_tool, call.completion_index)
     for read in (e for e in events if e.kind in ("TIME", "RAND")):
-        for call in calls:
+        for call in (c for c in calls if c.provenance != "adapter"):  # replay serves reads in order, keyed by site
             if call.arrival_index < read.arrival_index < call.completion_index and call.task_id != read.task_id:
                 raise ConcurrentJournalRefused(
                     refusal.format(what=f"task {read.task_id} read {read.kind} while {call.call_id} was in flight in {call.task_id}")
