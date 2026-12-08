@@ -1,6 +1,8 @@
 import asyncio
 import socket
 
+import anyio
+
 import httpx
 import httpx2
 import pytest
@@ -9,7 +11,18 @@ from agentreplay.context import Recorder, use
 from agentreplay.guard import EgressBlocked, allowed_egress, install_guard, uninstall_guard
 from agentreplay.transport import install, uninstall
 
-_REAL = (socket.getaddrinfo, socket.socket.connect, socket.socket.connect_ex, asyncio.BaseEventLoop.getaddrinfo)
+
+def _patched():
+    return (
+        socket.getaddrinfo,
+        socket.socket.connect,
+        socket.socket.connect_ex,
+        asyncio.BaseEventLoop.getaddrinfo,
+        anyio.connect_tcp,
+    )
+
+
+_REAL = _patched()
 
 
 @pytest.fixture
@@ -95,8 +108,7 @@ def test_install_resets_the_report(lookups, guard):
 def test_uninstall_restores_normal_sockets(guard):
     guard()
     uninstall_guard()
-    now = (socket.getaddrinfo, socket.socket.connect, socket.socket.connect_ex, asyncio.BaseEventLoop.getaddrinfo)
-    assert now == _REAL
+    assert _patched() == _REAL
 
 
 URL = "https://api.openai.com/v1/chat/completions"
@@ -127,3 +139,57 @@ async def test_guard_does_not_block_replayed_transport_traffic(guard, tmp_path):
         rec.close()
     finally:
         uninstall()
+
+
+@pytest.fixture
+def listener():
+    with socket.create_server(("localhost", 0), family=socket.AF_INET6, dualstack_ipv6=True) as srv:
+        yield srv.getsockname()[1]
+
+
+@pytest.mark.parametrize("entry", ["localhost", "localhost:{port}"])
+def test_an_allowed_hostname_can_actually_connect(guard, listener, entry):
+    guard(allow_hosts=[entry.format(port=listener)])
+    socket.create_connection(("localhost", listener)).close()  # connects to the resolved IP, not "localhost"
+    assert allowed_egress() == [f"localhost:{listener}"]
+    if ":" in entry:
+        with socket.socket(socket.AF_INET6) as s, pytest.raises(EgressBlocked):
+            s.connect(("::1", listener + 1))  # the resolved address is allowed on the allowed port only
+
+
+@pytest.mark.asyncio
+async def test_an_allowed_hostname_can_connect_from_asyncio(guard, listener):
+    guard(allow_hosts=[f"localhost:{listener}"])
+    _, writer = await asyncio.open_connection("localhost", listener)
+    writer.close()
+    await writer.wait_closed()
+
+
+@pytest.mark.parametrize("client", [httpx.AsyncClient, httpx2.AsyncClient])
+@pytest.mark.parametrize("url", ["http://192.0.2.1/", "http://[2001:db8::1]/"])
+@pytest.mark.asyncio
+async def test_async_client_to_a_literal_ip_raises_a_clean_egressblocked(guard, client, url):
+    guard()
+    async with client() as c:
+        with pytest.raises(EgressBlocked) as err:  # anyio skips DNS for literal IPs and connects in a task group
+            await c.get(url)
+    assert err.value.call_site.startswith(__file__)
+
+
+def test_allow_entries_with_service_names_and_lookups_without_a_port(lookups, guard):
+    guard(allow_hosts=["db:http"])
+    socket.getaddrinfo("db", 80)
+    socket.getaddrinfo("db", None)  # resolve first, connect later: the connect is still checked
+
+
+def test_uninstall_restores_another_tools_socket_patch(guard):
+    def theirs(self, address):
+        raise RuntimeError("theirs")
+
+    socket.socket.connect = theirs
+    try:
+        guard()
+        uninstall_guard()
+        assert socket.socket.__dict__["connect"] is theirs
+    finally:
+        del socket.socket.connect
