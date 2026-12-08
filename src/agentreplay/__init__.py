@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from agentreplay import transport
+from agentreplay.adapters import install_adapters, uninstall_adapters
 from agentreplay.clock import ConcurrentJournalRefused, install_clock, uninstall_clock
 from agentreplay.context import Recorder, install_task_parents, uninstall_task_parents, use
 from agentreplay.divergence import Divergence, ReplayMiss, ReplayReport, find_cause, find_replay_miss
@@ -84,6 +85,7 @@ def _running(recorder: Recorder, user_packages: Iterable[str], allow_hosts: list
     try:
         set_user_packages(user_packages)
         transport.install()
+        install_adapters()
         install_task_parents()
         install_clock(recorder)
         install_entropy(recorder)
@@ -105,6 +107,7 @@ def _running(recorder: Recorder, user_packages: Iterable[str], allow_hosts: list
         uninstall_entropy()
         uninstall_clock()
         uninstall_task_parents()
+        uninstall_adapters()
         transport.uninstall()
         set_user_packages(())
         recorder.close()

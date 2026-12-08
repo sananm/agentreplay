@@ -129,6 +129,8 @@ async def _recorded(call: _Call, awaitable: Any) -> Any:
 class _Call:
     """One wrapped call: started where the user called it, journaled when it resolves."""
 
+    provenance = "wrap"
+
     @classmethod
     def start(cls, kind: str, name: str, args: tuple, kwargs: dict) -> _Call | None:
         recorder = active()
@@ -145,10 +147,16 @@ class _Call:
 
     def serve(self) -> Any:  # at await time, where recording took its RNG fingerprint
         observed = ({"method": self._name, "url": ""}, self._body)
-        event = matcher(self._rec, "wrap").take(self._identity, self._hash, observed, f"{self._name}(...)")
+        event = matcher(self._rec, self.provenance).take(self._identity, self._hash, observed, f"{self._name}(...)")
         if event.error is not None:
             raise _rebuilt_error(event.error)
-        return _decode(json.loads(unpack(self._rec.blobs.get(event.response_blob))[1]))
+        return self.decoded(*unpack(self._rec.blobs.get(event.response_blob)))
+
+    def encoded(self, result: Any) -> tuple[dict, bytes]:
+        return {}, json.dumps(_encode(result, self._name)).encode()
+
+    def decoded(self, meta: dict, body: bytes) -> Any:
+        return _decode(json.loads(body))
 
     # Recording: the call's own work (HTTP, clock, randomness) runs beneath the boundary, unjournaled.
     def __enter__(self) -> _Call:
@@ -168,8 +176,7 @@ class _Call:
             self._append(None, error)
 
     def done(self, result: Any) -> Any:
-        encoded = _encode(result, self._name)
-        self._append(self._rec.blobs.put(pack({}, json.dumps(encoded).encode())), None)
+        self._append(self._rec.blobs.put(pack(*self.encoded(result))), None)
         return result
 
     def _append(self, response_blob: str | None, error: ErrorInfo | None) -> None:
@@ -182,7 +189,7 @@ class _Call:
                 request_blob=rec.blobs.put(pack({"method": self._name, "url": ""}, self._body)),
                 response_blob=response_blob, error=error, chunks=None, terminated_early=False,
                 started_at=self._started, ended_at=_real_time(), task_id=current_task_name(),
-                parent_task_id=parent_task_name(), provenance="wrap", rng_state=self._rng,
+                parent_task_id=parent_task_name(), provenance=self.provenance, rng_state=self._rng,
             )
         )
 
