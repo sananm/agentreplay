@@ -404,3 +404,22 @@ def test_faithful_timing_waits_for_real_even_under_the_replay_clock(patched, jou
     start = REAL_PERF_COUNTER()
     assert run_replayed(journal, lambda: asyncio.run(consume()))[0] == [b"a", b"b"]
     assert REAL_PERF_COUNTER() - start >= 0.09
+
+
+def test_anyio_sleep_returns_at_once_on_replay(tmp_path):
+    # anyio's backend binds asyncio.sleep early, and the SDKs' retry backoff sleeps through it
+    import anyio
+    import anyio._backends._asyncio  # noqa: F401 - imported before the session, as in any process that ran a client
+
+    import agentreplay
+
+    async def backoff():
+        await anyio.sleep(0.3)
+
+    path = tmp_path / "sleep.journal"
+    with agentreplay.record(path):
+        anyio.run(backoff)
+    start = time.perf_counter()
+    with agentreplay.replay(path):
+        anyio.run(backoff)
+    assert time.perf_counter() - start < 0.2

@@ -37,16 +37,24 @@ def offline_client():
     return openai.AsyncOpenAI(api_key="sk-none", http_client=httpx.AsyncClient(transport=httpx.MockTransport(no_network)))
 
 
-def test_recorded_refund_run_replays_with_zero_egress_and_identical_result(demo):
-    start = time.perf_counter()
+def replayed(demo):
     with replay(JOURNAL) as rec:
         result = asyncio.run(demo.run_agent("refund order 8812", client=offline_client()))
-    elapsed = time.perf_counter() - start
+    return result, rec.report()
+
+
+def test_recorded_refund_run_replays_with_zero_egress_and_identical_result(demo):
+    result, report = replayed(demo)
     assert (result.refund_id, result.answer) == ("r_99", "Refunded 42.0 for order 8812: r_99.")
     assert demo.REFUNDS == []  # the payments tool was served, not run
-    report = rec.report()
     assert (report.divergences, report.unconsumed, report.allowed_egress) == ([], [], [])
-    assert elapsed < 1.0  # the recorded 503's retry backoff is not slept
+
+
+def test_replay_does_not_sleep_the_recorded_retry_backoff(demo):
+    replayed(demo)  # warm: imports and graph compilation
+    start = time.perf_counter()
+    replayed(demo)
+    assert time.perf_counter() - start < 0.3  # the SDK's backoff after the recorded 503 is at least 0.375 s
 
 
 @pytest.fixture

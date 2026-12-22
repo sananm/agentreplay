@@ -50,7 +50,7 @@ def test_changed_prompt_passes_silently_under_vcrpy_default_matching(demo, casse
 
 
 def test_changed_prompt_raises_divergence_under_agentreplay(demo):
-    with pytest.raises(ReplayMiss, match="request_changed"):
+    with pytest.raises(ReplayMiss, match=r"request_changed(.|\n)*body\.messages\[1\]\.content.*8812' → '.*8813"):
         with replay(JOURNAL):
             run(demo, "refund order 8813")
 
