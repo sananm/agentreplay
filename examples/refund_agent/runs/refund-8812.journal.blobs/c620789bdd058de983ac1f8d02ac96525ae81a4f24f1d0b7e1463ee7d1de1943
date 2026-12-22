@@ -1,0 +1,2 @@
+{"headers": [["content-length", "401"], ["content-type", "application/json"]], "status": 200}
+{"id":"chatcmpl-demo","object":"chat.completion","created":0,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_issue_refund","type":"function","function":{"name":"issue_refund","arguments":"{\"order_id\": \"8812\", \"amount\": 42.0}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}

@@ -1,0 +1,70 @@
+"""The refund demo, end to end: its committed journal replays offline, fast, with the recorded result."""
+
+import asyncio
+import shutil
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import openai
+import pytest
+
+from agentreplay import replay
+
+pytest_plugins = ["pytester"]
+
+EXAMPLE = Path(__file__).parents[1] / "examples" / "refund_agent"
+JOURNAL = EXAMPLE / "runs" / "refund-8812.journal"
+
+
+@pytest.fixture
+def demo(monkeypatch):
+    monkeypatch.syspath_prepend(str(EXAMPLE))
+    for name in ("agent", "fake_openai", "test_refund_agent"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    import agent
+
+    yield agent
+    for name in ("agent", "fake_openai", "test_refund_agent"):
+        sys.modules.pop(name, None)
+
+
+def offline_client():
+    def no_network(request):
+        raise AssertionError(f"live call during replay: {request.url}")
+
+    return openai.AsyncOpenAI(api_key="sk-none", http_client=httpx.AsyncClient(transport=httpx.MockTransport(no_network)))
+
+
+def test_recorded_refund_run_replays_with_zero_egress_and_identical_result(demo):
+    start = time.perf_counter()
+    with replay(JOURNAL) as rec:
+        result = asyncio.run(demo.run_agent("refund order 8812", client=offline_client()))
+    elapsed = time.perf_counter() - start
+    assert (result.refund_id, result.answer) == ("r_99", "Refunded 42.0 for order 8812: r_99.")
+    assert demo.REFUNDS == []  # the payments tool was served, not run
+    report = rec.report()
+    assert (report.divergences, report.unconsumed, report.allowed_egress) == ([], [], [])
+    assert elapsed < 1.0  # the recorded 503's retry backoff is not slept
+
+
+@pytest.fixture
+def example(pytester, monkeypatch):
+    for name in ("agent", "fake_openai", "test_refund_agent"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    shutil.copytree(EXAMPLE, pytester.path, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+    pytester.makeini("[pytest]\nasyncio_default_fixture_loop_scope = function\n")
+    return pytester
+
+
+def test_the_example_test_passes_from_its_journal(example):
+    example.runpytest("test_refund_agent.py").assert_outcomes(passed=1)
+
+
+def test_changing_the_prompt_produces_a_divergence_naming_the_step(example):
+    agent = example.path / "agent.py"
+    agent.write_text(agent.read_text().replace("You handle refunds.", "You handle refunds politely."))
+    result = example.runpytest("test_refund_agent.py")
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*ReplayMiss: request_changed at *agent.py:*", "*body.messages[[]0].content: differs*"])

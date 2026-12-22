@@ -2,6 +2,9 @@
 name = "agentreplay"
 version = "0.1.0.dev0"
 description = "Deterministic record/replay for Python LLM agents"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 # No required runtime deps: httpx, httpx2 and langchain-core are each patched only if importable.
 dependencies = []

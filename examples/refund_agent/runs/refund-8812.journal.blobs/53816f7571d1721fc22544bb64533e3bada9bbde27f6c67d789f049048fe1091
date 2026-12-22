@@ -1,0 +1,2 @@
+{"headers": [["content-length", "276"], ["content-type", "application/json"]], "status": 200}
+{"id":"chatcmpl-demo","object":"chat.completion","created":0,"model":"gpt-4o-mini","choices":[{"index":0,"message":{"role":"assistant","content":"Refunded 42.0 for order 8812: r_99."},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
