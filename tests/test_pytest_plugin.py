@@ -1,5 +1,7 @@
-from contextlib import contextmanager
+import sqlite3
+from contextlib import closing, contextmanager
 from importlib.metadata import entry_points
+from types import SimpleNamespace
 
 import pytest
 
@@ -44,7 +46,7 @@ def test_plugin_is_registered_as_a_pytest11_entry_point():
 def test_record_flag_writes_the_journal_beside_the_test_file(pytester):
     (pytester.path / "agents").mkdir()
     (pytester.path / "agents" / "test_agent.py").write_text(AGENT.format(path="a", mark='"r.journal"'))
-    pytester.runpytest("--record").assert_outcomes(passed=1)  # run from the project root, not the test's folder
+    pytester.runpytest("--record").assert_outcomes(passed=1, warnings=0)  # from the project root, not the test's folder
     journal = pytester.path / "agents" / "r.journal"
     assert journal.exists() and journal.with_name("r.journal.blobs").is_dir()
     pytester.runpytest().assert_outcomes(passed=1)
@@ -129,7 +131,7 @@ def test_mark_options_are_passed_through(pytester, monkeypatch):
     def fake(name):
         def session(path, **options):
             calls.append((name, path.name, options))
-            yield
+            yield SimpleNamespace(journal=SimpleNamespace(events=lambda: [SimpleNamespace(call_id="x")]))
 
         return contextmanager(session)
 
@@ -146,6 +148,7 @@ def test_mark_options_are_passed_through(pytester, monkeypatch):
         """
     )
     pytester.runpytest().assert_outcomes(passed=1)
+    (pytester.path / "r.journal").unlink()  # an empty file: --record refuses to delete what is not a journal
     pytester.runpytest("--record").assert_outcomes(passed=1)
     assert calls == [
         ("replay", "r.journal", {"allow_hosts": ["localhost"], "faithful_timing": True, "user_packages": ["myagent"]}),
@@ -166,3 +169,85 @@ def test_mark_without_a_path_is_an_error(pytester):
     result = pytester.runpytest()
     result.assert_outcomes(failed=1)
     result.stdout.fnmatch_lines(["the replay mark needs the journal path*"])  # the failure itself, not source
+
+
+def test_record_never_deletes_a_file_that_is_not_a_journal(pytester):
+    (pytester.path / "data.json").write_text('{"precious": 1}')
+    agent(pytester, mark='"data.json"')
+    result = pytester.runpytest("--record")
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*NotAJournal*data.json*"])
+    assert (pytester.path / "data.json").read_text() == '{"precious": 1}'
+
+
+def test_record_never_deletes_a_blobs_folder_without_its_journal(pytester):
+    kept = pytester.path / "keep.blobs" / "f"
+    kept.parent.mkdir()
+    kept.write_text("someone else's")
+    agent(pytester, mark='"keep"')
+    result = pytester.runpytest("--record")
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines(["*keep.blobs exists without its journal*"])
+    assert kept.read_text() == "someone else's"
+
+
+@pytest.mark.parametrize("flag", [["--record"], []], ids=["record", "replay"])
+def test_two_tests_cannot_share_a_journal(pytester, flag):
+    pytester.makepyfile(
+        """
+        import pytest
+
+        pytestmark = pytest.mark.replay("agent.journal")
+
+        def test_one():
+            pass
+
+        @pytest.mark.parametrize("case", ["a", "b"])
+        def test_two(case):
+            pass
+        """
+    )
+    if not flag:
+        pytester.runpytest("--record", "-k", "test_one")
+    result = pytester.runpytest(*flag)
+    result.assert_outcomes(passed=1, failed=2)
+    result.stdout.fnmatch_lines(["*agent.journal is already used by *test_one; give each test its own journal*"])
+
+
+def test_a_recording_that_captured_nothing_warns(pytester):
+    pytester.makepyfile(
+        """
+        import pytest
+
+        @pytest.mark.replay("empty.journal")
+        def test_agent():
+            pass
+        """
+    )
+    result = pytester.runpytest("--record")
+    result.assert_outcomes(passed=1, warnings=1)
+    result.stdout.fnmatch_lines(["*nothing was recorded for test_agent*"])
+
+
+@pytest.mark.parametrize(
+    ("mark", "message"),
+    [('""', "the replay mark needs the journal path*"), ('"."', "the replay mark needs the journal path*"),
+     ('"r.journal", allow_host=["x"]', "unknown replay mark option allow_host*"),
+     ('"r.journal", "extra"', "the replay mark takes one journal path*")],
+    ids=["empty", "folder", "misspelled-option", "extra-path"],
+)
+def test_bad_mark_arguments_fail_in_both_modes(pytester, mark, message):
+    agent(pytester, mark=mark)
+    for flag in (["--record"], []):
+        result = pytester.runpytest(*flag)
+        result.assert_outcomes(failed=1)
+        result.stdout.fnmatch_lines([message])
+
+
+def test_record_replaces_a_journal_from_an_older_version(pytester):
+    agent(pytester)
+    pytester.runpytest("--record").assert_outcomes(passed=1)
+    with closing(sqlite3.connect(pytester.path / "r.journal")) as db:  # sqlite3's own `with` does not close
+        db.execute("PRAGMA user_version = 0")
+    pytester.runpytest("--record").assert_outcomes(passed=1)
+    pytester.runpytest().assert_outcomes(passed=1)
