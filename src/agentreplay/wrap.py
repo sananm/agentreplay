@@ -129,6 +129,8 @@ async def _recorded(call: _Call, awaitable: Any) -> Any:
 class _Call:
     """One wrapped call: started where the user called it, journaled when it resolves."""
 
+    provenance = "wrap"
+
     @classmethod
     def start(cls, kind: str, name: str, args: tuple, kwargs: dict) -> _Call | None:
         recorder = active()
@@ -139,16 +141,32 @@ class _Call:
     def __init__(self, recorder: Recorder, kind: str, name: str, args: tuple, kwargs: dict) -> None:
         self._rec, self._kind, self._name = recorder, kind, name
         self.replaying = recorder.mode == "replay"
-        self._identity = call_id(recorder.site_counts)
         self._body = _request_body(args, kwargs)
         self._hash = request_hash(name, "", self._body)
+        self._identity = self.identify()
+
+    def identify(self) -> str:
+        return call_id(self._rec.site_counts)
 
     def serve(self) -> Any:  # at await time, where recording took its RNG fingerprint
         observed = ({"method": self._name, "url": ""}, self._body)
-        event = matcher(self._rec, "wrap").take(self._identity, self._hash, observed, f"{self._name}(...)")
-        if event.error is not None:
-            raise _rebuilt_error(event.error)
-        return _decode(json.loads(unpack(self._rec.blobs.get(event.response_blob))[1]))
+        event = matcher(self._rec, self.provenance).take(self._identity, self._hash, observed, f"{self._name}(...)")
+        try:
+            if event.error is not None:
+                raise self.raised(event)
+            return self.decoded(*unpack(self._rec.blobs.get(event.response_blob)))
+        except UntrustedResultType as exc:
+            self._rec.refused.append(exc)  # raised again when replay() ends, even if the agent catches it
+            raise
+
+    def raised(self, event: Event) -> BaseException:
+        return _rebuilt_error(event.error)
+
+    def encoded(self, result: Any) -> tuple[dict, bytes]:
+        return {}, json.dumps(_encode(result, self._name)).encode()
+
+    def decoded(self, meta: dict, body: bytes) -> Any:
+        return _decode(json.loads(body))
 
     # Recording: the call's own work (HTTP, clock, randomness) runs beneath the boundary, unjournaled.
     def __enter__(self) -> _Call:
@@ -161,15 +179,22 @@ class _Call:
     def __exit__(self, exc_type: Any, exc: BaseException | None, tb: Any) -> None:
         self._beneath.__exit__(exc_type, exc, tb)
         if isinstance(exc, Exception) and not isinstance(exc, UnserializableResult):
-            error = ErrorInfo(
-                type=f"{type(exc).__module__}:{type(exc).__qualname__}", message=str(exc),
-                status=getattr(exc, "status_code", None), headers={},
-            )
-            self._append(None, error)
+            self._append(*self.failed(exc))
+
+    def failed(self, exc: Exception) -> tuple[str | None, ErrorInfo]:
+        error = ErrorInfo(
+            type=f"{type(exc).__module__}:{type(exc).__qualname__}", message=str(exc),
+            status=getattr(exc, "status_code", None), headers={},
+        )
+        return None, error
 
     def done(self, result: Any) -> Any:
-        encoded = _encode(result, self._name)
-        self._append(self._rec.blobs.put(pack({}, json.dumps(encoded).encode())), None)
+        try:
+            encoded = self.encoded(result)
+        except UnserializableResult as exc:
+            self._rec.refused.append(exc)  # raised again when record() ends, even if the agent catches it
+            raise
+        self._append(self._rec.blobs.put(pack(*encoded)), None)
         return result
 
     def _append(self, response_blob: str | None, error: ErrorInfo | None) -> None:
@@ -182,7 +207,7 @@ class _Call:
                 request_blob=rec.blobs.put(pack({"method": self._name, "url": ""}, self._body)),
                 response_blob=response_blob, error=error, chunks=None, terminated_early=False,
                 started_at=self._started, ended_at=_real_time(), task_id=current_task_name(),
-                parent_task_id=parent_task_name(), provenance="wrap", rng_state=self._rng,
+                parent_task_id=parent_task_name(), provenance=self.provenance, rng_state=self._rng,
             )
         )
 
