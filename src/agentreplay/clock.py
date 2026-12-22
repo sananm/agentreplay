@@ -42,6 +42,9 @@ _real_datetime = datetime.datetime
 
 # Modules whose timing belongs to the runtime, not the agent: their early bindings stay real.
 _SKIP_PREFIXES = ("asyncio", "anyio", "httpcore", "httpx", "agentreplay", "_pytest", "pytest")
+# ...except their sleeps: anyio's backend binds asyncio.sleep early, and the SDKs' retry backoff sleeps through it
+# (beneath a boundary, as in the HTTP stack itself, sleeps are real anyway)
+_SLEEPS_REBOUND_IN = ("anyio", "httpcore", "httpx")
 # Observability reads never change what an agent does; journaling them would make replay depend on the log
 # level or on whether tracing is on, so they always get the real clock.
 _UNRECORDED_READERS = ("logging", "langsmith", "opentelemetry")
@@ -270,6 +273,7 @@ _TIME_FUNCTIONS = {
     "perf_counter": _perf_counter, "perf_counter_ns": _perf_counter_ns, "localtime": _localtime, "gmtime": _gmtime,
     "strftime": _strftime, "ctime": _ctime, "asctime": _asctime, "sleep": _sleep,
 }
+_SLEEPS = (_real_sleep, _real_asyncio_sleep)
 _installed: list[tuple[Any, str, Any]] = []  # (owner, attribute, original) to restore
 _NOT_SET = object()
 
@@ -330,13 +334,14 @@ def _install() -> None:
     _installed.append((copyreg.dispatch_table, _real_datetime, _NOT_SET))
     # early bindings (`from time import time`) escape the module patches: rebind them, freezegun-style
     for module_name, module in list(sys.modules.items()):
-        if module is None or module_name in ("time", "datetime") or module_name.startswith(_SKIP_PREFIXES):
-            continue
-        if _is_stdlib(module):
+        if module is None or module_name in ("time", "datetime") or _is_stdlib(module):
             continue  # e.g. threading/queue's early-bound monotonic drive their own timeouts
+        only_sleeps = module_name.startswith(_SKIP_PREFIXES)
+        if only_sleeps and not module_name.startswith(_SLEEPS_REBOUND_IN):
+            continue
         for attribute, value in list(vars(module).items()):
             entry = _REPLACEMENTS.get(id(value))  # by identity: never hash arbitrary module globals
-            if entry is not None and entry[0] is value:
+            if entry is not None and entry[0] is value and (not only_sleeps or value in _SLEEPS):
                 patch(module, attribute, entry[1])
 
 

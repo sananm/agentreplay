@@ -2,9 +2,16 @@
 name = "agentreplay"
 version = "0.1.0.dev0"
 description = "Deterministic record/replay for Python LLM agents"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.11"
 # No required runtime deps: httpx, httpx2 and langchain-core are each patched only if importable.
 dependencies = []
+
+[project.urls]
+Repository = "https://github.com/sananm/agentreplay"
+Changelog = "https://github.com/sananm/agentreplay/blob/main/CHANGELOG.md"
 
 [project.entry-points.pytest11]
 agentreplay = "agentreplay.pytest_plugin"
@@ -31,7 +38,7 @@ dev = [
 ]
 
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]  # PEP 639 license-files
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
