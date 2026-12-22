@@ -3,14 +3,13 @@
 import asyncio
 import shutil
 import sys
-import time
 from pathlib import Path
 
 import httpx
 import openai
 import pytest
 
-from agentreplay import replay
+from agentreplay import clock, replay
 
 pytest_plugins = ["pytester"]
 
@@ -50,11 +49,17 @@ def test_recorded_refund_run_replays_with_zero_egress_and_identical_result(demo)
     assert (report.divergences, report.unconsumed, report.allowed_egress) == ([], [], [])
 
 
-def test_replay_does_not_sleep_the_recorded_retry_backoff(demo):
-    replayed(demo)  # warm: imports and graph compilation
-    start = time.perf_counter()
+def test_replay_does_not_sleep_the_recorded_retry_backoff(demo, monkeypatch):
+    slept = []
+    real = clock._real_asyncio_sleep
+
+    async def spy(delay, result=None):
+        slept.append(delay)
+        return await real(delay, result)
+
+    monkeypatch.setattr(clock, "_real_asyncio_sleep", spy)  # reached only through the replay clock's sleep
     replayed(demo)
-    assert time.perf_counter() - start < 0.3  # the SDK's backoff after the recorded 503 is at least 0.375 s
+    assert slept == [0]  # the SDK's backoff after the recorded 503, not slept
 
 
 @pytest.fixture

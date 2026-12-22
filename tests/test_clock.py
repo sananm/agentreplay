@@ -15,6 +15,7 @@ import httpx2
 import openai
 import pytest
 
+from agentreplay import clock
 from agentreplay.clock import ConcurrentJournalRefused, install_clock, uninstall_clock
 from agentreplay.context import Recorder, use
 from agentreplay.divergence import ReplayMiss
@@ -406,7 +407,7 @@ def test_faithful_timing_waits_for_real_even_under_the_replay_clock(patched, jou
     assert REAL_PERF_COUNTER() - start >= 0.09
 
 
-def test_anyio_sleep_returns_at_once_on_replay(tmp_path):
+def test_anyio_sleep_returns_at_once_on_replay(tmp_path, monkeypatch):
     # anyio's backend binds asyncio.sleep early, and the SDKs' retry backoff sleeps through it
     import anyio
     import anyio._backends._asyncio  # noqa: F401 - imported before the session, as in any process that ran a client
@@ -419,7 +420,14 @@ def test_anyio_sleep_returns_at_once_on_replay(tmp_path):
     path = tmp_path / "sleep.journal"
     with agentreplay.record(path):
         anyio.run(backoff)
-    start = time.perf_counter()
+    slept = []
+    real = clock._real_asyncio_sleep
+
+    async def spy(delay, result=None):
+        slept.append(delay)
+        return await real(delay, result)
+
+    monkeypatch.setattr(clock, "_real_asyncio_sleep", spy)  # reached only through the replay clock's sleep
     with agentreplay.replay(path):
         anyio.run(backoff)
-    assert time.perf_counter() - start < 0.2
+    assert slept == [0]
